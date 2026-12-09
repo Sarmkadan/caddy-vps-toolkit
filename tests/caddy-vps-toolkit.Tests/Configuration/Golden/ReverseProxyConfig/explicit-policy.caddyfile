@@ -1,0 +1,12 @@
+web.example.com {
+    reverse_proxy a.internal:8080 b.internal:8080 {
+        lb_policy least_conn
+        transport http {
+            dial_timeout 10s
+            response_header_timeout 30s
+        }
+        health_uri /health
+        health_interval 30s
+    }
+    header Cache-Control "no-store"
+}

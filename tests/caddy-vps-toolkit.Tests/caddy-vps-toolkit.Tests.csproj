@@ -31,4 +31,8 @@
     <ProjectReference Include="../../caddy-vps-toolkit.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="Configuration/Golden/**/*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

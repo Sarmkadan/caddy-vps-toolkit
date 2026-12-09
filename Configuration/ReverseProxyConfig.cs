@@ -14,6 +14,7 @@ using System.Text.RegularExpressions;
 using CaddyVpsToolkit.Core;
 using CaddyVpsToolkit.Core.Exceptions;
 using CaddyVpsToolkit.Domain.Models;
+using Microsoft.Extensions.ObjectPool;
 
 namespace CaddyVpsToolkit.Configuration
 {
@@ -37,6 +38,9 @@ namespace CaddyVpsToolkit.Configuration
         private static readonly Regex UpstreamUrlPattern = new(
             @"^https?://(?<authority>[^/?#]+)/?\z",
             RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static readonly ObjectPool<StringBuilder> StringBuilderPool =
+            new DefaultObjectPoolProvider().CreateStringBuilderPool();
 
         private readonly List<UpstreamEntry> _upstreams = new();
 
@@ -163,37 +167,50 @@ namespace CaddyVpsToolkit.Configuration
         {
             Validate();
 
-            var sb = new StringBuilder();
-            sb.AppendLine($"{Domain} {{");
-
-            var matcher = string.IsNullOrWhiteSpace(PathPrefix) ? "" : $" {PathPrefix}*";
-            var targets = string.Join(" ", _upstreams.Select(u => u.HostPort));
-            sb.AppendLine($"    reverse_proxy{matcher} {targets} {{");
-
-            if (LoadBalancingPolicy is not null)
+            // Values are written via interpolated-string handlers, which format numbers straight
+            // into the builder's buffer without intermediate strings. Line breaks still use
+            // AppendLine so the output matches the previous Environment.NewLine-based text.
+            var sb = StringBuilderPool.Get();
+            try
             {
-                sb.AppendLine($"        lb_policy {LoadBalancingPolicy}");
+                sb.Append($"{Domain} {{").AppendLine();
+
+                sb.Append("    reverse_proxy");
+                if (!string.IsNullOrWhiteSpace(PathPrefix))
+                    sb.Append($" {PathPrefix}*");
+                foreach (var upstream in _upstreams)
+                    sb.Append(' ').Append(upstream.HostPort);
+                sb.AppendLine(" {");
+
+                if (LoadBalancingPolicy is not null)
+                {
+                    sb.AppendLine($"        lb_policy {LoadBalancingPolicy}");
+                }
+                else if (_upstreams.Any(u => u.Weight != 1))
+                {
+                    sb.AppendLine("        lb_policy weighted_round_robin");
+                    foreach (var u in _upstreams)
+                        sb.AppendLine($"        # weight {u.HostPort} = {u.Weight}");
+                }
+
+                sb.AppendLine("        transport http {");
+                sb.AppendLine($"            dial_timeout {DialTimeoutSeconds}s");
+                sb.AppendLine($"            response_header_timeout {ResponseHeaderTimeoutSeconds}s");
+                sb.AppendLine("        }");
+                sb.AppendLine("        health_uri /health");
+                sb.AppendLine($"        health_interval {AppConstants.DefaultHealthCheckIntervalSeconds}s");
+                sb.AppendLine("    }");
+
+                foreach (var (key, value) in ExtraHeaders)
+                    sb.Append($"    header {key} \"{value}\"").AppendLine();
+
+                sb.AppendLine("}");
+                return sb.ToString();
             }
-            else if (_upstreams.Any(u => u.Weight != 1))
+            finally
             {
-                sb.AppendLine("        lb_policy weighted_round_robin");
-                foreach (var u in _upstreams)
-                    sb.AppendLine($"        # weight {u.HostPort} = {u.Weight}");
+                StringBuilderPool.Return(sb);
             }
-
-            sb.AppendLine("        transport http {");
-            sb.AppendLine($"            dial_timeout {DialTimeoutSeconds}s");
-            sb.AppendLine($"            response_header_timeout {ResponseHeaderTimeoutSeconds}s");
-            sb.AppendLine("        }");
-            sb.AppendLine("        health_uri /health");
-            sb.AppendLine($"        health_interval {AppConstants.DefaultHealthCheckIntervalSeconds}s");
-            sb.AppendLine("    }");
-
-            foreach (var (key, value) in ExtraHeaders)
-                sb.AppendLine($"    header {key} \"{value}\"");
-
-            sb.AppendLine("}");
-            return sb.ToString();
         }
 
         private static bool IsValidUpstream(string value)

@@ -1,0 +1,16 @@
+api.example.com {
+    reverse_proxy /api* 127.0.0.1:3000 http://10.0.0.2:3001/ [::1]:9000 {
+        lb_policy weighted_round_robin
+        # weight 127.0.0.1:3000 = 3
+        # weight http://10.0.0.2:3001/ = 1
+        # weight [::1]:9000 = 2
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 60s
+        }
+        health_uri /health
+        health_interval 30s
+    }
+    header X-Frame-Options "DENY"
+    header Strict-Transport-Security "max-age=31536000"
+}
