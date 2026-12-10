@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace CaddyVpsToolkit.Domain.Models
 {
@@ -16,6 +17,12 @@ namespace CaddyVpsToolkit.Domain.Models
     /// </summary>
     public sealed class SystemdUnitConfig
     {
+        private static readonly Regex UnitNameRegex = new(
+            @"^[A-Za-z0-9][A-Za-z0-9:_.@-]*\.service\z", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+
+        private static readonly Regex EnvironmentKeyRegex = new(
+            @"^[A-Za-z_][A-Za-z0-9_]*\z", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+
         public string Id { get; set; } = Guid.NewGuid().ToString();
 
         [Required]
@@ -72,6 +79,9 @@ namespace CaddyVpsToolkit.Domain.Models
             if (string.IsNullOrWhiteSpace(UnitName))
                 throw new ValidationException("Unit name is required");
 
+            if (!UnitNameRegex.IsMatch(UnitName))
+                throw new ValidationException("Unit name must be a file name ending in .service using only letters, digits, '-', '_', '.', ':' and '@'");
+
             if (string.IsNullOrWhiteSpace(ExecStart))
                 throw new ValidationException("ExecStart is required");
 
@@ -80,7 +90,61 @@ namespace CaddyVpsToolkit.Domain.Models
 
             if (RestartDelaySeconds < 0)
                 throw new ValidationException("Restart delay cannot be negative");
+
+            if (RestartPolicy == RestartPolicy.OnExitStatus)
+                throw new ValidationException("Restart policy OnExitStatus is not supported by systemd");
+
+            RejectControlCharacters(ExecStart, nameof(ExecStart));
+            RejectControlCharacters(ExecReload, nameof(ExecReload));
+            RejectControlCharacters(ExecStop, nameof(ExecStop));
+            RejectControlCharacters(User, nameof(User));
+            RejectControlCharacters(Group, nameof(Group));
+            RejectControlCharacters(WorkingDirectory, nameof(WorkingDirectory));
+            RejectControlCharacters(Type, nameof(Type));
+            RejectControlCharacters(StandardOutput, nameof(StandardOutput));
+            RejectControlCharacters(StandardError, nameof(StandardError));
+            RejectControlCharactersInEach(After, nameof(After));
+            RejectControlCharactersInEach(Wants, nameof(Wants));
+            RejectControlCharactersInEach(EnvironmentFiles, nameof(EnvironmentFiles));
+
+            foreach (var env in Environment)
+            {
+                if (env.Key is null || !EnvironmentKeyRegex.IsMatch(env.Key))
+                    throw new ValidationException("Environment variable names must match [A-Za-z_][A-Za-z0-9_]*");
+
+                RejectControlCharacters(env.Value, "Environment value");
+            }
         }
+
+        private static void RejectControlCharacters(string? value, string fieldName)
+        {
+            if (value is not null && value.Any(char.IsControl))
+                throw new ValidationException($"{fieldName} must not contain control characters or newlines");
+        }
+
+        private static void RejectControlCharactersInEach(IEnumerable<string?> values, string fieldName)
+        {
+            foreach (var value in values)
+                RejectControlCharacters(value, fieldName);
+        }
+
+        private static string ToSystemdRestartValue(RestartPolicy policy) => policy switch
+        {
+            RestartPolicy.No => "no",
+            RestartPolicy.Always => "always",
+            RestartPolicy.OnSuccess => "on-success",
+            RestartPolicy.OnFailure => "on-failure",
+            RestartPolicy.OnAbnormal => "on-abnormal",
+            RestartPolicy.OnWatchdog => "on-watchdog",
+            _ => throw new ValidationException($"Restart policy {policy} is not supported by systemd")
+        };
+
+        /// <summary>
+        /// Escapes an Environment= value for a double-quoted systemd assignment: backslash and double quote
+        /// are backslash-escaped and '%' is doubled so systemd does not expand it as a specifier.
+        /// </summary>
+        private static string EscapeEnvironmentValue(string? value) =>
+            (value ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("%", "%%");
 
         public string GenerateSystemdContent()
         {
@@ -111,7 +175,7 @@ namespace CaddyVpsToolkit.Domain.Models
             if (!string.IsNullOrWhiteSpace(ExecStop))
                 lines.Add($"ExecStop={ExecStop}");
 
-            lines.Add($"Restart={RestartPolicy.ToString().ToLower()}");
+            lines.Add($"Restart={ToSystemdRestartValue(RestartPolicy)}");
             lines.Add($"RestartSec={RestartDelaySeconds}");
             lines.Add($"StandardOutput={StandardOutput}");
             lines.Add($"StandardError={StandardError}");
@@ -119,7 +183,7 @@ namespace CaddyVpsToolkit.Domain.Models
             lines.Add($"StartLimitBurst={StartLimitBurst}");
 
             foreach (var env in Environment)
-                lines.Add($"Environment=\"{env.Key}={env.Value}\"");
+                lines.Add($"Environment=\"{env.Key}={EscapeEnvironmentValue(env.Value)}\"");
 
             foreach (var envFile in EnvironmentFiles)
                 lines.Add($"EnvironmentFile={envFile}");
