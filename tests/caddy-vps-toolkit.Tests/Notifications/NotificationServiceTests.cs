@@ -650,6 +650,123 @@ namespace CaddyVpsToolkit.Tests.Notifications
             suppressionDictSize.Should().NotBeNull();
         }
 
+        [Fact]
+        public async Task SendAsync_AfterConsecutiveFailuresReachThreshold_StopsInvokingProvider()
+        {
+            // Arrange
+            const int threshold = 3;
+            var options = new NotificationSuppressionOptions
+            {
+                RetryEnabled = false,
+                CircuitBreakerEnabled = true,
+                CircuitBreakerFailureThreshold = threshold
+            };
+            var provider = new ScriptedNotificationProvider { Succeed = false };
+            var service = new NotificationService(_logger, options,
+                circuitBreakerFactory: new CircuitBreakerFactory(_logger, threshold, 60));
+            service.Register(provider);
+
+            // Act
+            for (var i = 0; i < threshold; i++)
+            {
+                await service.SendAsync($"Failure {i}", "message");
+            }
+            var afterThreshold = await service.SendAsync("After threshold", "message");
+
+            // Assert
+            afterThreshold.Should().BeFalse();
+            provider.SendCount.Should().Be(threshold);
+        }
+
+        [Fact]
+        public async Task SendAsync_FailedDelivery_IsNotSuppressedOnRetry()
+        {
+            // Arrange
+            var options = new NotificationSuppressionOptions { RetryEnabled = false };
+            var provider = new ScriptedNotificationProvider { Succeed = false };
+            var service = new NotificationService(_logger, options);
+            service.Register(provider);
+
+            // Act
+            var firstAttempt = await service.SendAsync("Disk full", "Root volume above 95%");
+            provider.Succeed = true;
+            var retry = await service.SendAsync("Disk full", "Root volume above 95%");
+
+            // Assert
+            firstAttempt.Should().BeFalse();
+            retry.Should().BeTrue();
+            provider.SendCount.Should().Be(2);
+        }
+
+        [Fact]
+        public async Task SendAsync_SuccessfulDelivery_IsSuppressedOnRepeat()
+        {
+            // Arrange
+            var options = new NotificationSuppressionOptions { RetryEnabled = false };
+            var provider = new ScriptedNotificationProvider { Succeed = true };
+            var service = new NotificationService(_logger, options);
+            service.Register(provider);
+
+            // Act
+            var first = await service.SendAsync("Disk full", "Root volume above 95%");
+            var repeat = await service.SendAsync("Disk full", "Root volume above 95%");
+
+            // Assert
+            first.Should().BeTrue();
+            repeat.Should().BeTrue();
+            provider.SendCount.Should().Be(1);
+        }
+
+        [Fact]
+        public async Task SendAsync_WhenTrackingLimitExceeded_EvictsOldestAndKeepsNewest()
+        {
+            // Arrange
+            var options = new NotificationSuppressionOptions
+            {
+                RetryEnabled = false,
+                MaxTrackedNotifications = 3
+            };
+            var provider = new ScriptedNotificationProvider { Succeed = true };
+            var service = new NotificationService(_logger, options);
+            service.Register(provider);
+
+            // Act - five distinct alerts; the small delay keeps delivery timestamps distinct
+            for (var i = 1; i <= 5; i++)
+            {
+                await service.SendAsync($"Alert {i}", "message");
+                await Task.Delay(20);
+            }
+
+            // Assert - the three newest are still suppressed, so the provider is not invoked again
+            provider.SendCount.Should().Be(5);
+            for (var i = 3; i <= 5; i++)
+            {
+                await service.SendAsync($"Alert {i}", "message");
+            }
+            provider.SendCount.Should().Be(5);
+
+            // The oldest entry was evicted, so it is delivered again
+            await service.SendAsync("Alert 1", "message");
+            provider.SendCount.Should().Be(6);
+        }
+
+        /// <summary>
+        /// Test notification provider whose outcome is controlled by the test
+        /// </summary>
+        private class ScriptedNotificationProvider : INotificationProvider
+        {
+            private static int _counter;
+            public bool Succeed { get; set; }
+            public int SendCount { get; private set; }
+            public string ProviderName { get; } = $"ScriptedProvider_{System.Threading.Interlocked.Increment(ref _counter)}";
+
+            public Task<bool> SendAsync(Notification notification)
+            {
+                SendCount++;
+                return Task.FromResult(Succeed);
+            }
+        }
+
         /// <summary>
         /// Test notification provider that tracks send calls
         /// </summary>

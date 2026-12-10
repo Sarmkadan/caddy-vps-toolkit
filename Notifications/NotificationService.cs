@@ -5,7 +5,9 @@
 // =====================================================================
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using CaddyVpsToolkit.Middleware;
 using CaddyVpsToolkit.Utilities;
@@ -67,7 +69,8 @@ namespace CaddyVpsToolkit.Notifications
     /// </summary>
     public sealed class NotificationService
     {
-        private readonly Dictionary<string, INotificationProvider> _providers = new();
+        private readonly ConcurrentDictionary<string, INotificationProvider> _providers = new();
+        private readonly ConcurrentDictionary<string, ICircuitBreaker> _circuitBreakers = new();
         private readonly ILogger _logger;
         private readonly NotificationSuppressionOptions _suppressionOptions;
         private readonly Dictionary<string, DateTime> _recentNotifications = new();
@@ -155,28 +158,42 @@ namespace CaddyVpsToolkit.Notifications
                     }
                 }
 
-                // Add/update the notification in our tracking dictionary
+                return false; // Don't suppress
+            }
+        }
+
+        /// <summary>
+        /// Record that a notification with the given key was delivered, so identical notifications
+        /// within the suppression window are suppressed. Evicts the oldest tracked keys when the
+        /// tracking limit is exceeded. Does nothing when suppression is disabled.
+        /// </summary>
+        /// <param name="key">The suppression key of the delivered notification</param>
+        private void RecordSuccessfulSend(string key)
+        {
+            if (!_suppressionOptions.Enabled)
+            {
+                return;
+            }
+
+            lock (_suppressionLock)
+            {
                 _recentNotifications[key] = DateTime.UtcNow;
 
                 // Clean up old entries to prevent memory leaks
-                if (_recentNotifications.Count > _suppressionOptions.MaxTrackedNotifications)
+                var excess = _recentNotifications.Count - _suppressionOptions.MaxTrackedNotifications;
+                if (excess > 0)
                 {
-                    // Remove the oldest entries
-                    var oldestKeys = new List<string>();
-                    foreach (var entry in _recentNotifications)
-                    {
-                        oldestKeys.Add(entry.Key);
-                        if (oldestKeys.Count >= 100) // Remove in batches
-                            break;
-                    }
+                    var oldestKeys = _recentNotifications
+                        .OrderBy(entry => entry.Value)
+                        .Take(excess)
+                        .Select(entry => entry.Key)
+                        .ToList();
 
                     foreach (var oldestKey in oldestKeys)
                     {
                         _recentNotifications.Remove(oldestKey);
                     }
                 }
-
-                return false; // Don't suppress
             }
         }
 
@@ -228,7 +245,9 @@ namespace CaddyVpsToolkit.Notifications
 
             if (_suppressionOptions.CircuitBreakerEnabled)
             {
-                circuitBreaker = _circuitBreakerFactory.Create(provider.ProviderName);
+                // One breaker per provider for the service lifetime, so failures accumulate across sends.
+                // ExecuteAsync records each outcome itself; do not record it again here.
+                circuitBreaker = _circuitBreakers.GetOrAdd(provider.ProviderName, name => _circuitBreakerFactory.Create(name));
             }
             else
             {
@@ -238,7 +257,7 @@ namespace CaddyVpsToolkit.Notifications
             try
             {
                 // Use circuit breaker to execute the send operation
-                var success = await circuitBreaker.ExecuteAsync(async () =>
+                return await circuitBreaker.ExecuteAsync(async () =>
                 {
                     // Apply retry policy if enabled
                     if (_suppressionOptions.RetryEnabled)
@@ -254,21 +273,9 @@ namespace CaddyVpsToolkit.Notifications
                         return await provider.SendAsync(notification);
                     }
                 });
-
-                if (success)
-                {
-                    circuitBreaker.RecordSuccess();
-                    return true;
-                }
-                else
-                {
-                    circuitBreaker.RecordFailure();
-                    return false;
-                }
             }
             catch (Exception ex)
             {
-                circuitBreaker.RecordFailure();
                 await _logger.LogErrorAsync(Render(NotificationTemplates.ProviderSendError,
                     ("provider", provider.ProviderName), ("error", ex.Message)));
                 return false;
@@ -326,6 +333,12 @@ namespace CaddyVpsToolkit.Notifications
                     results.Add(false);
                     failedProviders.Add((provider.ProviderName, ex.Message));
                 }
+            }
+
+            // Only a delivered notification should suppress identical retries; a total failure must stay retryable
+            if (successfulProviders.Count > 0)
+            {
+                RecordSuccessfulSend(suppressionKey);
             }
 
             // Log dead-letter entries for failed deliveries
