@@ -164,15 +164,15 @@ namespace CaddyVpsToolkit.Tests.Services
                 UpstreamUrl   = "http://localhost:3000",
                 CustomHeaders = new Dictionary<string, string>
                 {
-                    { "X-Real-IP",    "{remote_host}" },
-                    { "X-Request-ID", "{uuid}" },
+                    { "X-Real-IP",    "203.0.113.7" },
+                    { "X-Request-ID", "req-42" },
                 },
             };
 
             var block = _sut.GenerateRouteBlock(route);
 
-            block.Should().Contain("header +X-Real-IP {remote_host}");
-            block.Should().Contain("header +X-Request-ID {uuid}");
+            block.Should().Contain("header +X-Real-IP 203.0.113.7");
+            block.Should().Contain("header +X-Request-ID req-42");
         }
 
         [Fact]
@@ -204,7 +204,7 @@ namespace CaddyVpsToolkit.Tests.Services
 
             var block = _sut.GenerateRouteBlock(route);
 
-            block.Should().Contain("basicauth {");
+            block.Should().Contain("basic_auth {");
             block.Should().Contain("admin $2a$14$hashed");
         }
 
@@ -238,6 +238,254 @@ namespace CaddyVpsToolkit.Tests.Services
             var block = _sut.GenerateRouteBlock(route);
 
             block.Should().Contain("uri strip_prefix /app");
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_ReverseProxy_UsesHeaderUpAndTransportTimeouts()
+        {
+            var route = new CaddyRoute
+            {
+                Domain      = "app.example.com",
+                UpstreamUrl = "http://localhost:3000",
+                TimeoutSeconds = 45,
+            };
+
+            var block = _sut.GenerateRouteBlock(route);
+
+            block.Should().Contain("reverse_proxy http://localhost:3000 {");
+            block.Should().Contain("header_up Host {upstream_hostport}");
+            block.Should().Contain("transport http {");
+            block.Should().Contain("read_timeout 45s");
+            block.Should().Contain("write_timeout 45s");
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_PreserveHostHeader_OmitsHeaderUp()
+        {
+            var route = new CaddyRoute
+            {
+                Domain              = "app.example.com",
+                UpstreamUrl         = "http://localhost:3000",
+                PreserveHostHeader  = true,
+            };
+
+            var block = _sut.GenerateRouteBlock(route);
+
+            block.Should().NotContain("header_up");
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_NeverEmitsReverseProxyHeaderOrSiteTimeouts()
+        {
+            var route = new CaddyRoute
+            {
+                Domain      = "app.example.com",
+                UpstreamUrl = "http://localhost:3000",
+                Path        = "/api",
+            };
+
+            var block = _sut.GenerateRouteBlock(route);
+
+            block.Should().NotContain("reverse_proxy_header");
+            block.Should().NotContain("timeouts");
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_PathBranch_EmitsTlsAtSiteLevelOutsideHandle()
+        {
+            var route = new CaddyRoute
+            {
+                Domain         = "*.example.com",
+                UpstreamUrl    = "http://localhost:6000",
+                Path           = "/api",
+                TlsDnsProvider = "cloudflare",
+            };
+
+            var block = _sut.GenerateRouteBlock(route);
+
+            block.Should().Contain("\n    tls {\n        dns cloudflare\n    }\n");
+            block.Should().NotContain("        tls {");
+            block.IndexOf("    tls {", StringComparison.Ordinal)
+                .Should().BeGreaterThan(block.IndexOf("    handle @", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_PathBranch_IndentsDirectivesInsideHandle()
+        {
+            var route = new CaddyRoute
+            {
+                Domain         = "app.example.com",
+                UpstreamUrl    = "http://localhost:3000",
+                Path           = "/api",
+                RateLimitRule  = "10r/s",
+            };
+
+            var block = _sut.GenerateRouteBlock(route);
+
+            block.Should().Contain("\n        reverse_proxy http://localhost:3000 {\n");
+            block.Should().Contain("\n        rate_limit 10r/s\n");
+            block.Should().Contain("\n    }\n}\n");
+        }
+
+        [Fact]
+        public async Task GenerateRouteBlock_FullRoute_ProducesBalancedCaddyfile()
+        {
+            var route = new CaddyRoute
+            {
+                ServiceId             = "my-service",
+                Domain                = "app.example.com",
+                UpstreamUrl           = "http://localhost:3000",
+                Path                  = "/api",
+                StripPath             = true,
+                PreserveHostHeader    = false,
+                RateLimitRule         = "10r/s",
+                CustomHeaders         = new Dictionary<string, string> { { "X-Note", "hello world" } },
+                BasicAuthEnabled      = true,
+                BasicAuthUsername     = "admin",
+                BasicAuthPasswordHash = "$2a$14$hashed",
+                TlsDnsProvider        = "cloudflare",
+            };
+
+            var block = _sut.GenerateRouteBlock(route);
+
+            (await _sut.ValidateCaddyfileAsync(block)).Should().BeTrue();
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_HeaderValueWithSpaces_IsQuoted()
+        {
+            var route = new CaddyRoute
+            {
+                Domain        = "app.example.com",
+                UpstreamUrl   = "http://localhost:3000",
+                CustomHeaders = new Dictionary<string, string> { { "X-Note", "hello world" } },
+            };
+
+            var block = _sut.GenerateRouteBlock(route);
+
+            block.Should().Contain("header +X-Note \"hello world\"");
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_HeaderValueWithQuote_Throws()
+        {
+            var route = new CaddyRoute
+            {
+                Domain        = "app.example.com",
+                UpstreamUrl   = "http://localhost:3000",
+                CustomHeaders = new Dictionary<string, string> { { "X-Note", "say \"hi\"" } },
+            };
+
+            Action act = () => _sut.GenerateRouteBlock(route);
+
+            act.Should().Throw<CaddyOperationException>();
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_HeaderValueWithBackslash_Throws()
+        {
+            var route = new CaddyRoute
+            {
+                Domain        = "app.example.com",
+                UpstreamUrl   = "http://localhost:3000",
+                CustomHeaders = new Dictionary<string, string> { { "X-Note", "C:\\temp" } },
+            };
+
+            Action act = () => _sut.GenerateRouteBlock(route);
+
+            act.Should().Throw<CaddyOperationException>();
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_HeaderValueWithNewline_Throws()
+        {
+            var route = new CaddyRoute
+            {
+                Domain        = "app.example.com",
+                UpstreamUrl   = "http://localhost:3000",
+                CustomHeaders = new Dictionary<string, string> { { "X-Note", "ok\nreverse_proxy evil:80" } },
+            };
+
+            Action act = () => _sut.GenerateRouteBlock(route);
+
+            act.Should().Throw<CaddyOperationException>()
+                .Which.Message.Should().NotContain("evil");
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_HeaderValueWithBrace_Throws()
+        {
+            var route = new CaddyRoute
+            {
+                Domain        = "app.example.com",
+                UpstreamUrl   = "http://localhost:3000",
+                CustomHeaders = new Dictionary<string, string> { { "X-Note", "x } tls evil" } },
+            };
+
+            Action act = () => _sut.GenerateRouteBlock(route);
+
+            act.Should().Throw<CaddyOperationException>();
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_RateLimitRuleWithNewline_Throws()
+        {
+            var route = new CaddyRoute
+            {
+                Domain        = "api.example.com",
+                UpstreamUrl   = "http://localhost:8080",
+                RateLimitRule = "10r/s\n    reverse_proxy evil:80",
+            };
+
+            Action act = () => _sut.GenerateRouteBlock(route);
+
+            act.Should().Throw<CaddyOperationException>();
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_RateLimitRuleWithBrace_Throws()
+        {
+            var route = new CaddyRoute
+            {
+                Domain        = "api.example.com",
+                UpstreamUrl   = "http://localhost:8080",
+                RateLimitRule = "10r/s }",
+            };
+
+            Action act = () => _sut.GenerateRouteBlock(route);
+
+            act.Should().Throw<CaddyOperationException>();
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_PathWithWhitespace_Throws()
+        {
+            var route = new CaddyRoute
+            {
+                Domain      = "app.example.com",
+                UpstreamUrl = "http://localhost:3000",
+                Path        = "/api extra",
+            };
+
+            Action act = () => _sut.GenerateRouteBlock(route);
+
+            act.Should().Throw<CaddyOperationException>();
+        }
+
+        [Fact]
+        public void GenerateRouteBlock_BasicAuthWithoutHash_Throws()
+        {
+            var route = new CaddyRoute
+            {
+                Domain                = "secure.example.com",
+                UpstreamUrl           = "http://localhost:9000",
+                BasicAuthEnabled      = true,
+                BasicAuthUsername     = "admin",
+            };
+
+            Action act = () => _sut.GenerateRouteBlock(route);
+
+            act.Should().Throw<CaddyOperationException>();
         }
 
         // ─── ValidateCaddyfileAsync ────────────────────────────────────────────

@@ -223,13 +223,22 @@ namespace CaddyVpsToolkit.Services
         }
 
         /// <summary>
-        /// Generate route block for a single route.
-        /// When a non-root path is configured, uses a named matcher so the site block header stays
-        /// as the bare domain. Named matcher identifiers must not contain hyphens; service names are
-        /// sanitized via <see cref="CaddyRoute.GetCaddyMatcherName"/> (hyphens replaced with underscores).
+        /// Generate the Caddyfile site block for a single route.
+        /// A non-root path is matched with a named matcher inside a <c>handle</c> block while the
+        /// site address stays the bare domain. Directives shared by both layouts are emitted by one
+        /// helper, and <c>tls</c> is always emitted at site level.
+        /// Named matcher identifiers must not contain hyphens; service names are sanitized via
+        /// <see cref="CaddyRoute.GetCaddyMatcherName"/> (hyphens replaced with underscores).
         /// </summary>
         /// <param name="route">The Caddy route.</param>
-        /// <returns>The generated route block.</returns>
+        /// <returns>The generated route block, terminated by a blank line.</returns>
+        /// <exception cref="ArgumentNullException">Thrown when <paramref name="route"/> is null.</exception>
+        /// <exception cref="CaddyOperationException">
+        /// Thrown when an interpolated value contains a control character or brace, when a single-token
+        /// value contains whitespace, a quote, a hash or a backslash, when a header value contains a quote
+        /// or backslash, or when basic auth is enabled without a password hash.
+        /// The offending value is not included in the message.
+        /// </exception>
         public string GenerateRouteBlock(CaddyRoute route)
         {
             if (route is null)
@@ -238,91 +247,136 @@ namespace CaddyVpsToolkit.Services
             route.Validate();
 
             var sb = new StringBuilder();
-            var hasPath = !string.IsNullOrWhiteSpace(route.Path) && route.Path != "/";
+            sb.AppendLine($"{SafeValue(nameof(route.Domain), route.Domain)} {{");
 
-            if (hasPath)
+            if (HasNonRootPath(route))
             {
                 // Named matcher identifiers in Caddyfile syntax must not contain hyphens;
                 // GetCaddyMatcherName() returns an underscore-safe identifier.
-                var matcherName = route.GetCaddyMatcherName();
-                sb.AppendLine($"{route.Domain} {{");
-                sb.AppendLine($"    @{matcherName} path {route.Path}*");
+                var matcherName = ToCaddyToken("matcher name", route.GetCaddyMatcherName());
+                var path = ToCaddyToken(nameof(route.Path), route.Path);
+                sb.AppendLine($"    @{matcherName} path {path}*");
                 sb.AppendLine($"    handle @{matcherName} {{");
-                sb.AppendLine($"        reverse_proxy {route.UpstreamUrl}");
-
-                if (route.StripPath)
-                    sb.AppendLine($"        uri strip_prefix {route.Path}");
-
-                if (!route.PreserveHostHeader)
-                    sb.AppendLine("        reverse_proxy_header -Host");
-
-                if (!string.IsNullOrWhiteSpace(route.RateLimitRule))
-                    sb.AppendLine($"        rate_limit {route.RateLimitRule}");
-
-                foreach (var header in route.CustomHeaders)
-                    sb.AppendLine($"        header +{header.Key} {header.Value}");
-
-                if (route.BasicAuthEnabled && !string.IsNullOrWhiteSpace(route.BasicAuthUsername))
-                {
-                    sb.AppendLine($"        basicauth {{");
-                    sb.AppendLine($"            {route.BasicAuthUsername} {route.BasicAuthPasswordHash}");
-                    sb.AppendLine("        }");
-                }
-
-                sb.AppendLine($"        timeouts {{");
-                sb.AppendLine($"            read {route.TimeoutSeconds}s");
-                sb.AppendLine($"            write {route.TimeoutSeconds}s");
-                sb.AppendLine($"        }}");
-
-                if (!string.IsNullOrWhiteSpace(route.TlsDnsProvider))
-                {
-                    sb.AppendLine($"    tls {{");
-                    sb.AppendLine($"        dns {route.TlsDnsProvider}");
-                    sb.AppendLine($"    }}");
-                }
-
+                AppendRouteDirectives(sb, route, "        ");
                 sb.AppendLine("    }");
-                sb.AppendLine("}");
             }
             else
             {
-                sb.AppendLine($"{route.Domain} {{");
-                sb.AppendLine($"    reverse_proxy {route.UpstreamUrl}");
-
-                if (!route.PreserveHostHeader)
-                    sb.AppendLine("    reverse_proxy_header -Host");
-
-                if (!string.IsNullOrWhiteSpace(route.RateLimitRule))
-                    sb.AppendLine($"    rate_limit {route.RateLimitRule}");
-
-                foreach (var header in route.CustomHeaders)
-                    sb.AppendLine($"    header +{header.Key} {header.Value}");
-
-                if (route.BasicAuthEnabled && !string.IsNullOrWhiteSpace(route.BasicAuthUsername))
-                {
-                    sb.AppendLine($"    basicauth {{");
-                    sb.AppendLine($"        {route.BasicAuthUsername} {route.BasicAuthPasswordHash}");
-                    sb.AppendLine("    }");
-                }
-
-                sb.AppendLine($"    timeouts {{");
-                sb.AppendLine($"        read {route.TimeoutSeconds}s");
-                sb.AppendLine($"        write {route.TimeoutSeconds}s");
-                sb.AppendLine($"    }}");
-
-                if (!string.IsNullOrWhiteSpace(route.TlsDnsProvider))
-                {
-                    sb.AppendLine($"    tls {{");
-                    sb.AppendLine($"        dns {route.TlsDnsProvider}");
-                    sb.AppendLine($"    }}");
-                }
-
-                sb.AppendLine("}");
+                AppendRouteDirectives(sb, route, "    ");
             }
 
+            if (!string.IsNullOrWhiteSpace(route.TlsDnsProvider))
+            {
+                sb.AppendLine("    tls {");
+                sb.AppendLine($"        dns {ToCaddyToken(nameof(route.TlsDnsProvider), route.TlsDnsProvider)}");
+                sb.AppendLine("    }");
+            }
+
+            sb.AppendLine("}");
             sb.AppendLine();
 
             return sb.ToString();
+        }
+
+        /// <summary>
+        /// Appends the directives that run inside a route's site block or <c>handle</c> block.
+        /// </summary>
+        /// <param name="sb">The builder to append to.</param>
+        /// <param name="route">The validated route.</param>
+        /// <param name="indent">The indentation applied to every emitted line.</param>
+        private static void AppendRouteDirectives(StringBuilder sb, CaddyRoute route, string indent)
+        {
+            if (route.StripPath && HasNonRootPath(route))
+                sb.AppendLine($"{indent}uri strip_prefix {ToCaddyToken(nameof(route.Path), route.Path)}");
+
+            sb.AppendLine($"{indent}reverse_proxy {ToCaddyToken(nameof(route.UpstreamUrl), route.UpstreamUrl)} {{");
+            if (!route.PreserveHostHeader)
+                sb.AppendLine($"{indent}    header_up Host {{upstream_hostport}}");
+            sb.AppendLine($"{indent}    transport http {{");
+            sb.AppendLine($"{indent}        read_timeout {route.TimeoutSeconds}s");
+            sb.AppendLine($"{indent}        write_timeout {route.TimeoutSeconds}s");
+            sb.AppendLine($"{indent}    }}");
+            sb.AppendLine($"{indent}}}");
+
+            if (!string.IsNullOrWhiteSpace(route.RateLimitRule))
+                sb.AppendLine($"{indent}rate_limit {SafeValue(nameof(route.RateLimitRule), route.RateLimitRule)}");
+
+            foreach (var header in route.CustomHeaders)
+                sb.AppendLine($"{indent}header +{ToCaddyToken("header name", header.Key)} {FormatHeaderValue(header.Value)}");
+
+            if (route.BasicAuthEnabled && !string.IsNullOrWhiteSpace(route.BasicAuthUsername))
+            {
+                // Dropping the block silently would serve the route without authentication.
+                if (string.IsNullOrWhiteSpace(route.BasicAuthPasswordHash))
+                    throw new CaddyOperationException("Basic auth requires a password hash");
+
+                sb.AppendLine($"{indent}basic_auth {{");
+                sb.AppendLine($"{indent}    {ToCaddyToken(nameof(route.BasicAuthUsername), route.BasicAuthUsername)} {ToCaddyToken(nameof(route.BasicAuthPasswordHash), route.BasicAuthPasswordHash)}");
+                sb.AppendLine($"{indent}}}");
+            }
+        }
+
+        private static bool HasNonRootPath(CaddyRoute route) =>
+            !string.IsNullOrWhiteSpace(route.Path) && route.Path != "/";
+
+        /// <summary>
+        /// Rejects control characters and braces in a value interpolated into a Caddyfile.
+        /// </summary>
+        /// <param name="fieldName">The route field name, used in the exception message.</param>
+        /// <param name="value">The value to check.</param>
+        /// <returns>The value unchanged.</returns>
+        /// <exception cref="CaddyOperationException">Thrown when the value contains a rejected character.</exception>
+        private static string SafeValue(string fieldName, string value)
+        {
+            try
+            {
+                return TemplateValueSanitizer.SanitizeCaddyValue(value);
+            }
+            catch (ArgumentException)
+            {
+                // The sanitizer echoes the value in its message, which must not leak into output.
+                throw new CaddyOperationException($"Invalid Caddyfile value for {fieldName}: control characters and braces are not allowed.");
+            }
+        }
+
+        /// <summary>
+        /// Validates a value that Caddy reads as a single unquoted token.
+        /// </summary>
+        /// <param name="fieldName">The route field name, used in the exception message.</param>
+        /// <param name="value">The value to check.</param>
+        /// <returns>The value unchanged.</returns>
+        /// <exception cref="CaddyOperationException">Thrown when the value contains a rejected character or whitespace, quote, hash or backslash.</exception>
+        private static string ToCaddyToken(string fieldName, string value)
+        {
+            var safe = SafeValue(fieldName, value);
+            if (safe?.Any(c => char.IsWhiteSpace(c) || c is '"' or '#' or '\\') == true)
+                throw new CaddyOperationException($"Invalid Caddyfile value for {fieldName}: whitespace, quotes, '#' and backslashes are not allowed.");
+
+            return safe;
+        }
+
+        /// <summary>
+        /// Formats a header value for a Caddyfile <c>header</c> directive. Values containing whitespace
+        /// or '#' are wrapped in double quotes; an empty value becomes <c>""</c>.
+        /// </summary>
+        /// <param name="value">The raw header value; null is treated as empty.</param>
+        /// <returns>The formatted value.</returns>
+        /// <exception cref="CaddyOperationException">Thrown when the value contains a control character, a brace, a double quote or a backslash.</exception>
+        private static string FormatHeaderValue(string value)
+        {
+            var safe = SafeValue("header value", value) ?? string.Empty;
+            // Inside quotes Caddy only treats \" as an escape, so quotes and backslashes cannot be
+            // written safely without an escaping scheme; they are rejected instead.
+            if (safe.Any(c => c is '"' or '\\'))
+                throw new CaddyOperationException("Invalid Caddyfile value for header value: quotes and backslashes are not allowed.");
+
+            if (safe.Length == 0)
+                return "\"\"";
+
+            if (safe.Any(c => char.IsWhiteSpace(c) || c == '#'))
+                return "\"" + safe + "\"";
+
+            return safe;
         }
 
         /// <summary>
