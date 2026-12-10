@@ -7,7 +7,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using CaddyVpsToolkit.Core;
 using CaddyVpsToolkit.Domain.Models;
@@ -149,21 +151,14 @@ namespace CaddyVpsToolkit.Services
         /// </summary>
         public async Task<ServiceStatus> GetServiceStatusAsync(string unitName)
         {
-            if (string.IsNullOrWhiteSpace(unitName))
-                throw new ArgumentException("Unit name is required", nameof(unitName));
+            ValidateUnitName(unitName);
 
             try
             {
-                var output = await ExecuteCommandAsync("systemctl", $"is-active {unitName}", captureOutput: true);
+                // is-active exits non-zero for inactive/failed/activating units; the state is on stdout either way
+                var output = await ExecuteCommandAsync("systemctl", new[] { "is-active", unitName }, captureOutput: true, throwOnNonZeroExit: false);
 
-                return output.Trim() switch
-                {
-                    "active" => ServiceStatus.Running,
-                    "inactive" => ServiceStatus.Stopped,
-                    "activating" => ServiceStatus.Restarting,
-                    "failed" => ServiceStatus.Failed,
-                    _ => ServiceStatus.Unknown
-                };
+                return MapActiveStateOutput(output);
             }
             catch
             {
@@ -240,9 +235,11 @@ namespace CaddyVpsToolkit.Services
         /// </summary>
         public async Task<SystemdUnitStatus> GetDetailedStatusAsync(string unitName)
         {
+            ValidateUnitName(unitName);
+
             try
             {
-                var statusOutput = await ExecuteCommandAsync("systemctl", $"show {unitName}", captureOutput: true);
+                var statusOutput = await ExecuteCommandAsync("systemctl", new[] { "show", unitName }, captureOutput: true);
                 var status = new SystemdUnitStatus { UnitName = unitName };
 
                 var lines = statusOutput.Split(new[] { "\n" }, StringSplitOptions.RemoveEmptyEntries);
@@ -259,7 +256,7 @@ namespace CaddyVpsToolkit.Services
                     }
                     else if (line.StartsWith("TimeoutStartUSec="))
                     {
-                        if (ulong.TryParse(line.Substring("TimeoutStartUSec=".Length), out ulong timeout))
+                        if (TryParseSystemdDurationUsec(line.Substring("TimeoutStartUSec=".Length), out ulong timeout))
                             status.TimeoutStartUsec = timeout;
                     }
                 }
@@ -274,9 +271,11 @@ namespace CaddyVpsToolkit.Services
 
         private async Task<bool> ExecuteServiceCommandAsync(string command, string unitName)
         {
+            ValidateUnitName(unitName);
+
             try
             {
-                await ExecuteCommandAsync("systemctl", $"{command} {unitName}");
+                await ExecuteCommandAsync("systemctl", new[] { command, unitName });
                 return true;
             }
             catch (Exception ex)
@@ -289,7 +288,7 @@ namespace CaddyVpsToolkit.Services
         {
             try
             {
-                await ExecuteCommandAsync("systemctl", command);
+                await ExecuteCommandAsync("systemctl", new[] { command });
                 return true;
             }
             catch (Exception ex)
@@ -298,42 +297,172 @@ namespace CaddyVpsToolkit.Services
             }
         }
 
-        private async Task<string> ExecuteCommandAsync(string program, string arguments, bool captureOutput = false)
+        private async Task<string> ExecuteCommandAsync(string program, string[] arguments, bool captureOutput = false, bool throwOnNonZeroExit = true)
         {
-		ArgumentException.ThrowIfNullOrEmpty(program);
-		ArgumentException.ThrowIfNullOrEmpty(arguments);
+            ArgumentException.ThrowIfNullOrEmpty(program);
+            ArgumentNullException.ThrowIfNull(arguments);
 
             var psi = new ProcessStartInfo
             {
                 FileName = program,
-                Arguments = arguments,
                 RedirectStandardOutput = captureOutput,
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
 
+            // ArgumentList passes each element as a single argv entry, so unit names are never re-split
+            foreach (var argument in arguments)
+                psi.ArgumentList.Add(argument);
+
             using (var process = Process.Start(psi))
             {
                 var outputTask = captureOutput ? process.StandardOutput.ReadToEndAsync() : Task.FromResult("");
                 var errorTask = process.StandardError.ReadToEndAsync();
 
-                await Task.WhenAll(outputTask, errorTask);
-
-                if (!process.WaitForExit(AppConstants.SystemdCommandTimeoutSeconds * 1000))
+                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(AppConstants.SystemdCommandTimeoutSeconds));
+                try
+                {
+                    await process.WaitForExitAsync(timeoutCts.Token);
+                }
+                catch (OperationCanceledException)
                 {
                     // Kill the entire process tree to ensure all child processes are terminated
-				process.Kill(entireProcessTree: true);
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // The process exited between the timeout and the kill
+                    }
 
-				// Wait for the process to fully terminate and allow pipes to drain
-				process.WaitForExit();
-                    throw new TimeoutException($"Command '{program} {arguments}' timed out");
+                    // Pipes close once the tree is gone; drain them before reporting the timeout
+                    await Task.WhenAll(outputTask, errorTask);
+                    throw new TimeoutException($"Command '{program} {string.Join(" ", arguments)}' timed out");
                 }
 
-                if (process.ExitCode != 0)
-                    throw new SystemdOperationException($"Command failed with exit code {process.ExitCode}: {errorTask.Result}");
+                await Task.WhenAll(outputTask, errorTask);
+
+                if (throwOnNonZeroExit && process.ExitCode != 0)
+                    throw new SystemdOperationException($"Command failed with exit code {process.ExitCode}: {await errorTask}");
 
                 return await outputTask;
+            }
+        }
+
+        /// <summary>
+        /// Maps the stdout of <c>systemctl is-active</c> to a <see cref="ServiceStatus"/>.
+        /// </summary>
+        /// <param name="output">Captured stdout; surrounding whitespace is ignored.</param>
+        /// <returns>The mapped status, or <see cref="ServiceStatus.Unknown"/> for null, empty or unrecognised states (e.g. <c>deactivating</c>, <c>reloading</c>).</returns>
+        internal static ServiceStatus MapActiveStateOutput(string? output)
+        {
+            return output?.Trim() switch
+            {
+                "active" => ServiceStatus.Running,
+                "inactive" => ServiceStatus.Stopped,
+                "activating" => ServiceStatus.Restarting,
+                "failed" => ServiceStatus.Failed,
+                _ => ServiceStatus.Unknown
+            };
+        }
+
+        /// <summary>
+        /// Rejects unit names that systemctl would read as an option or that would not remain a single argument.
+        /// </summary>
+        /// <param name="unitName">The unit name to check.</param>
+        /// <exception cref="ArgumentException">Thrown when the name is null, empty or whitespace, starts with '-', or contains whitespace or control characters.</exception>
+        internal static void ValidateUnitName(string? unitName)
+        {
+            if (string.IsNullOrWhiteSpace(unitName))
+                throw new ArgumentException("Unit name is required", nameof(unitName));
+
+            if (unitName[0] == '-')
+                throw new ArgumentException("Unit name must not start with '-'", nameof(unitName));
+
+            foreach (var c in unitName)
+            {
+                if (char.IsWhiteSpace(c) || char.IsControl(c))
+                    throw new ArgumentException("Unit name must not contain whitespace or control characters", nameof(unitName));
+            }
+        }
+
+        // Microseconds per suffix as printed by systemd's format_timespan. Month and year use systemd's
+        // fixed lengths (30.4375 and 365.25 days).
+        private static readonly Dictionary<string, decimal> DurationUnitsUsec = new(StringComparer.Ordinal)
+        {
+            ["us"] = 1m,
+            ["ms"] = 1_000m,
+            ["s"] = 1_000_000m,
+            ["min"] = 60_000_000m,
+            ["h"] = 3_600_000_000m,
+            ["d"] = 86_400_000_000m,
+            ["w"] = 604_800_000_000m,
+            ["month"] = 2_629_800_000_000m,
+            ["y"] = 31_557_600_000_000m
+        };
+
+        /// <summary>
+        /// Parses a systemd human-readable duration such as <c>1min 30s</c>, <c>500ms</c> or <c>1.5s</c> into microseconds.
+        /// </summary>
+        /// <param name="value">The duration text. Components are separated by spaces; a bare <c>0</c> is accepted.</param>
+        /// <param name="usec">On success, the duration in microseconds with fractions truncated; <c>infinity</c> yields <see cref="ulong.MaxValue"/>. Otherwise 0.</param>
+        /// <returns><c>true</c> if parsed; <c>false</c> for null, empty, unknown units, malformed numbers, a bare non-zero number, or overflow.</returns>
+        internal static bool TryParseSystemdDurationUsec(string? value, out ulong usec)
+        {
+            usec = 0;
+            var text = value?.Trim();
+
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            if (text == "infinity")
+            {
+                usec = ulong.MaxValue;
+                return true;
+            }
+
+            try
+            {
+                decimal total = 0;
+                foreach (var token in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var numberLength = 0;
+                    while (numberLength < token.Length && (char.IsAsciiDigit(token[numberLength]) || token[numberLength] == '.'))
+                        numberLength++;
+
+                    if (numberLength == 0)
+                        return false;
+
+                    if (!decimal.TryParse(token.AsSpan(0, numberLength), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var amount))
+                        return false;
+
+                    var unit = token.Substring(numberLength);
+                    if (unit.Length == 0)
+                    {
+                        // systemd prints a bare "0" for a zero duration; any other bare number is ambiguous
+                        if (amount != 0)
+                            return false;
+                        continue;
+                    }
+
+                    if (!DurationUnitsUsec.TryGetValue(unit, out var factor))
+                        return false;
+
+                    total += amount * factor;
+                }
+
+                if (total > ulong.MaxValue)
+                    return false;
+
+                usec = (ulong)decimal.Truncate(total);
+                return true;
+            }
+            catch (OverflowException)
+            {
+                usec = 0;
+                return false;
             }
         }
 
