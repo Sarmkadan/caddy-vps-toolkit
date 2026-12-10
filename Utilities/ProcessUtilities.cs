@@ -148,15 +148,12 @@ namespace CaddyVpsToolkit.Utilities
                     // Use StringBuilder to efficiently capture output with size limits
                     var outputBuilder = new StringBuilder();
                     var errorBuilder = new StringBuilder();
-                    var outputLines = new StringBuilder();
-                    var errorLines = new StringBuilder();
 
                     // Create tasks for reading output streams
                     var outputReadTask = ReadStreamWithLimitAsync(
                         process.StandardOutput,
                         outputBuilder,
                         maxOutputSize,
-                        outputLines,
                         outputCallback,
                         linkedToken);
 
@@ -164,7 +161,6 @@ namespace CaddyVpsToolkit.Utilities
                         process.StandardError,
                         errorBuilder,
                         maxErrorSize,
-                        errorLines,
                         errorCallback,
                         linkedToken);
 
@@ -178,8 +174,8 @@ namespace CaddyVpsToolkit.Utilities
                         ExitCode = process.ExitCode,
                         Output = outputBuilder.ToString(),
                         Error = errorBuilder.ToString(),
-                        OutputTruncated = outputBuilder.Length > maxOutputSize && maxOutputSize > 0,
-                        ErrorTruncated = errorBuilder.Length > maxErrorSize && maxErrorSize > 0,
+                        OutputTruncated = outputReadTask.Result,
+                        ErrorTruncated = errorReadTask.Result,
                         IsSuccess = process.ExitCode == 0
                     };
                 }
@@ -237,52 +233,82 @@ namespace CaddyVpsToolkit.Utilities
                 if (i >= n)
                     break;
 
-                // Start of argument
-                int start = i;
+                // Start of argument: quotes are stripped, backslashes before a quote are unescaped
+                var arg = new StringBuilder();
                 bool inQuotes = false;
 
                 while (i < n)
                 {
-                    if (commandLine[i] == '"')
-                    {
-                        inQuotes = !inQuotes;
-                        i++;
-                    }
-                    else if (commandLine[i] == '\\' && i + 1 < n && commandLine[i + 1] == '"')
-                    {
-                        // Escaped quote - skip both characters
-                        i += 2;
-                    }
-                    else if (char.IsWhiteSpace(commandLine[i]) && !inQuotes)
+                    char c = commandLine[i];
+
+                    if (!inQuotes && char.IsWhiteSpace(c))
                     {
                         // End of argument
                         break;
                     }
+
+                    if (c == '\\')
+                    {
+                        // A run of backslashes is literal unless it precedes a quote:
+                        // 2n backslashes + quote -> n backslashes and a quote toggle,
+                        // 2n+1 backslashes + quote -> n backslashes and a literal quote.
+                        int backslashes = 0;
+                        while (i < n && commandLine[i] == '\\')
+                        {
+                            backslashes++;
+                            i++;
+                        }
+
+                        if (i < n && commandLine[i] == '"')
+                        {
+                            arg.Append('\\', backslashes / 2);
+                            if (backslashes % 2 == 0)
+                            {
+                                inQuotes = !inQuotes;
+                            }
+                            else
+                            {
+                                arg.Append('"');
+                            }
+                            i++;
+                        }
+                        else
+                        {
+                            arg.Append('\\', backslashes);
+                        }
+                    }
+                    else if (c == '"')
+                    {
+                        inQuotes = !inQuotes;
+                        i++;
+                    }
                     else
                     {
+                        arg.Append(c);
                         i++;
                     }
                 }
 
-                // Extract argument
-                string arg = commandLine.Substring(start, i - start);
-                args.Add(arg);
+                args.Add(arg.ToString());
             }
 
             return args.ToArray();
         }
 
         /// <summary>
-        /// Read a stream with size limit and optional line-by-line callback
+        /// Read a stream to the end, appending at most <paramref name="maxSize"/> characters to
+        /// <paramref name="outputBuilder"/> and invoking <paramref name="lineCallback"/> for every line.
+        /// The stream is drained to EOF even after the cap is reached so the child process never blocks on a full pipe.
         /// </summary>
-        private static async Task ReadStreamWithLimitAsync(
+        /// <returns>True if the stream produced more characters than <paramref name="maxSize"/>; false otherwise or when <paramref name="maxSize"/> is 0 (unlimited).</returns>
+        private static async Task<bool> ReadStreamWithLimitAsync(
             StreamReader reader,
             StringBuilder outputBuilder,
             int maxSize,
-            StringBuilder? lineBuffer,
             Action<string>? lineCallback,
             CancellationToken cancellationToken)
         {
+            var truncated = false;
             const int bufferSize = 4096;
             var buffer = new char[bufferSize];
             var bytesRead = 0;
@@ -320,31 +346,20 @@ namespace CaddyVpsToolkit.Utilities
                     }
                 }
 
-                // Check if we've exceeded the size limit
-                if (maxSize > 0)
+                // Keep the first maxSize characters; discard the rest but keep reading
+                if (maxSize > 0 && outputBuilder.Length + readCount > maxSize)
                 {
-                    var charsToAdd = readCount;
-                    if (outputBuilder.Length + charsToAdd > maxSize)
-                    {
-                        // Calculate how many characters we can actually add
-                        var remaining = maxSize - outputBuilder.Length;
-                        if (remaining > 0)
-                        {
-                            outputBuilder.Append(buffer, 0, remaining);
-                        }
-                        // Skip the rest to enforce the limit
-                        break;
-                    }
-                    else
-                    {
-                        outputBuilder.Append(buffer, 0, readCount);
-                    }
+                    var remaining = Math.Max(0, maxSize - outputBuilder.Length);
+                    outputBuilder.Append(buffer, 0, remaining);
+                    truncated = true;
                 }
                 else
                 {
                     outputBuilder.Append(buffer, 0, readCount);
                 }
             }
+
+            return truncated;
         }
 
         /// <summary>

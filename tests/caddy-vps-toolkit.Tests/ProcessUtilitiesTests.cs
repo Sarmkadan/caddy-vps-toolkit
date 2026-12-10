@@ -95,6 +95,116 @@ namespace CaddyVpsToolkit.Tests
         }
 
         /// <summary>
+        /// Verifies that a double-quoted argument containing a space reaches the child process as a single
+        /// argument with the surrounding quotes removed. Uses <c>/bin/sh -c 'printf %s "$1"'</c> so the
+        /// received value is echoed back exactly. Skipped on platforms without <c>/bin/sh</c>.
+        /// </summary>
+        [Fact]
+        public async Task ExecuteAsync_WhenArgumentIsQuoted_ShouldPassSingleUnquotedArgument()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
+                !RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                return; // skip test on unsupported OS
+            }
+
+            // Command line: -c "printf %s \"$1\"" sh "my file.txt"
+            var result = await ProcessUtilities.ExecuteAsync(
+                "/bin/sh",
+                "-c \"printf %s \\\"$1\\\"\" sh \"my file.txt\"",
+                timeoutMs: 5000);
+
+            Assert.True(result.IsSuccess, $"Process should succeed, but got error: {result.Error}");
+            Assert.Equal("my file.txt", result.Output);
+        }
+
+        /// <summary>
+        /// Verifies that a backslash-escaped quote inside an unquoted argument (<c>a\"b</c>) is passed to the
+        /// child process as a literal quote character, following CommandLineToArgvW rules.
+        /// Skipped on platforms without <c>/bin/sh</c>.
+        /// </summary>
+        [Fact]
+        public async Task ExecuteAsync_WhenArgumentContainsEscapedQuote_ShouldPassLiteralQuote()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
+                !RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                return; // skip test on unsupported OS
+            }
+
+            // Command line: -c "printf %s \"$1\"" sh a\"b
+            var result = await ProcessUtilities.ExecuteAsync(
+                "/bin/sh",
+                "-c \"printf %s \\\"$1\\\"\" sh a\\\"b",
+                timeoutMs: 5000);
+
+            Assert.True(result.IsSuccess, $"Process should succeed, but got error: {result.Error}");
+            Assert.Equal("a\"b", result.Output);
+        }
+
+        /// <summary>
+        /// Verifies that a command producing far more output than <c>maxOutputSize</c> still completes well
+        /// before its timeout (the reader keeps draining the pipe), returns exactly <c>maxOutputSize</c>
+        /// characters, and reports <see cref="ProcessUtilities.ProcessResult.OutputTruncated"/> as true.
+        /// Skipped on platforms without <c>/bin/sh</c>.
+        /// </summary>
+        [Fact]
+        public async Task ExecuteAsync_WhenOutputExceedsLimit_ShouldTruncateWithoutHanging()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
+                !RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                return; // skip test on unsupported OS
+            }
+
+            const int maxOutputSize = 64;
+
+            // seq writes roughly 590 KB, far more than the 64 KB pipe buffer, so a reader that stops early would block it.
+            var result = await ProcessUtilities.ExecuteAsync(
+                "/bin/sh",
+                "-c \"seq 1 100000\"",
+                maxOutputSize: maxOutputSize,
+                maxErrorSize: ProcessUtilities.DefaultMaxErrorSize,
+                timeoutMs: 10000);
+
+            Assert.False(result.TimedOut, "Process should not hang on a full pipe after the output cap is reached");
+            Assert.True(result.IsSuccess, $"Process should succeed, but got error: {result.Error}");
+            Assert.True(result.OutputTruncated);
+            Assert.False(result.ErrorTruncated);
+            Assert.Equal(maxOutputSize, result.Output.Length);
+        }
+
+        /// <summary>
+        /// Verifies that the line callback continues to receive every line after the output cap has been
+        /// reached, even though the captured <see cref="ProcessUtilities.ProcessResult.Output"/> is truncated.
+        /// </summary>
+        [Fact]
+        public async Task ExecuteAsync_WhenOutputExceedsLimit_LineCallbackStillReceivesAllLines()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
+                !RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                return; // skip test on unsupported OS
+            }
+
+            var lines = new System.Collections.Generic.List<string>();
+
+            var result = await ProcessUtilities.ExecuteAsync(
+                "/bin/sh",
+                "-c \"seq 1 100000\"",
+                maxOutputSize: 64,
+                maxErrorSize: ProcessUtilities.DefaultMaxErrorSize,
+                outputCallback: lines.Add,
+                timeoutMs: 10000);
+
+            Assert.False(result.TimedOut, "Process should not hang on a full pipe after the output cap is reached");
+            Assert.True(result.OutputTruncated);
+            Assert.Equal(100000, lines.Count);
+            Assert.Equal("1", lines[0].TrimEnd('\r', '\n'));
+            Assert.Equal("100000", lines[lines.Count - 1].TrimEnd('\r', '\n'));
+        }
+
+        /// <summary>
         /// Verifies that <see cref="ProcessUtilities.ProcessResult.GetOutput"/> returns the error text
         /// when a result carries both standard output and a non-empty error.
         /// </summary>
