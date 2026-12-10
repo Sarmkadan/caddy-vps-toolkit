@@ -5,9 +5,12 @@
 // =============================================================================
 
 using System;
+using System.Collections.Generic;
+using System.Data.SQLite;
 using System.IO;
 using System.Reflection;
 using System.Threading.Tasks;
+using CaddyVpsToolkit.Core;
 using CaddyVpsToolkit.Data;
 using CaddyVpsToolkit.Domain.Models;
 using FluentAssertions;
@@ -175,6 +178,200 @@ namespace CaddyVpsToolkit.Tests.Data
 
             // Assert
             newCount.Should().Be(initialCount + 1);
+        }
+
+        /// <summary>
+        /// Tests that the health check and exposed ports survive an add followed by a read.
+        /// </summary>
+        [Fact]
+        public async Task AddAsync_ShouldRoundTripHealthCheckAndExposedPorts()
+        {
+            // Arrange
+            var service = CreateService("HealthRoundTripService", 8085);
+            service.HealthCheck = new HealthCheckConfig
+            {
+                Type = HealthCheckType.Http,
+                Endpoint = "/health",
+                IntervalSeconds = 15,
+                ExpectedHttpStatus = 204
+            };
+            service.ExposedPorts = new List<ServicePort>
+            {
+                new ServicePort { InternalPort = 8443, ExternalPort = 443, Protocol = PortProtocol.Tcp, Description = "tls", IsPublic = true }
+            };
+
+            // Act
+            await _sut.AddAsync(service);
+            var retrieved = await _sut.GetByIdAsync(service.Id);
+
+            // Assert
+            retrieved.HealthCheck.Should().NotBeNull();
+            retrieved.HealthCheck.Type.Should().Be(HealthCheckType.Http);
+            retrieved.HealthCheck.Endpoint.Should().Be("/health");
+            retrieved.HealthCheck.IntervalSeconds.Should().Be(15);
+            retrieved.HealthCheck.ExpectedHttpStatus.Should().Be(204);
+            retrieved.ExposedPorts.Should().ContainSingle();
+            retrieved.ExposedPorts[0].InternalPort.Should().Be(8443);
+            retrieved.ExposedPorts[0].ExternalPort.Should().Be(443);
+            retrieved.ExposedPorts[0].Protocol.Should().Be(PortProtocol.Tcp);
+            retrieved.ExposedPorts[0].Description.Should().Be("tls");
+            retrieved.ExposedPorts[0].IsPublic.Should().BeTrue();
+        }
+
+        /// <summary>
+        /// Tests that updating the health check and exposed ports persists the changes, and that clearing them
+        /// reads back as no health check and an empty port list.
+        /// </summary>
+        [Fact]
+        public async Task UpdateAsync_ShouldPersistAndClearHealthCheckAndExposedPorts()
+        {
+            // Arrange
+            var service = CreateService("HealthUpdateService", 8086);
+            await _sut.AddAsync(service);
+            var initial = await _sut.GetByIdAsync(service.Id);
+            initial.HealthCheck.Should().BeNull();
+            initial.ExposedPorts.Should().BeEmpty();
+
+            // Act
+            service.HealthCheck = new HealthCheckConfig { Type = HealthCheckType.Tcp, Endpoint = "8086" };
+            service.ExposedPorts = new List<ServicePort> { new ServicePort { InternalPort = 9000, ExternalPort = 9001 } };
+            await _sut.UpdateAsync(service);
+            var updated = await _sut.GetByIdAsync(service.Id);
+
+            service.HealthCheck = null;
+            service.ExposedPorts = new List<ServicePort>();
+            await _sut.UpdateAsync(service);
+            var cleared = await _sut.GetByIdAsync(service.Id);
+
+            // Assert
+            updated.HealthCheck.Should().NotBeNull();
+            updated.HealthCheck.Type.Should().Be(HealthCheckType.Tcp);
+            updated.ExposedPorts.Should().ContainSingle();
+            updated.ExposedPorts[0].ExternalPort.Should().Be(9001);
+            cleared.HealthCheck.Should().BeNull();
+            cleared.ExposedPorts.Should().BeEmpty();
+        }
+
+        /// <summary>
+        /// Tests that timestamps read back with <see cref="DateTimeKind.Utc"/> and the same ticks they were stored with.
+        /// </summary>
+        [Fact]
+        public async Task GetByIdAsync_ShouldReturnUtcTimestamps()
+        {
+            // Arrange
+            var service = CreateService("UtcTimestampService", 8087);
+            var createdAt = DateTime.UtcNow.AddDays(-1);
+            service.CreatedAt = createdAt;
+            await _sut.AddAsync(service);
+
+            // Act
+            var retrieved = await _sut.GetByIdAsync(service.Id);
+
+            // Assert
+            retrieved.CreatedAt.Kind.Should().Be(DateTimeKind.Utc);
+            retrieved.UpdatedAt.Kind.Should().Be(DateTimeKind.Utc);
+            retrieved.CreatedAt.Ticks.Should().Be(createdAt.Ticks);
+        }
+
+        /// <summary>
+        /// Tests that LIKE wildcards in the search query match literally rather than as patterns.
+        /// </summary>
+        [Fact]
+        public async Task SearchAsync_ShouldTreatLikeWildcardsLiterally()
+        {
+            // Arrange
+            await _sut.AddAsync(CreateService("Wild_Card One", 8088));
+            await _sut.AddAsync(CreateService("WildCard Two", 8089));
+            await _sut.AddAsync(CreateService("Other Service", 8090));
+
+            // Act
+            var underscoreMatches = await _sut.SearchAsync("_");
+            var percentMatches = await _sut.SearchAsync("%");
+
+            // Assert
+            underscoreMatches.Should().ContainSingle();
+            underscoreMatches[0].Name.Should().Be("Wild_Card One");
+            percentMatches.Should().BeEmpty();
+        }
+
+        /// <summary>
+        /// Tests that a database created before the health check and exposed ports columns existed is migrated
+        /// in place, and that existing rows read back with default values.
+        /// </summary>
+        [Fact]
+        public async Task InitializeDatabase_ShouldAddMissingColumnsToLegacyTable()
+        {
+            // Arrange: a legacy Services table without HealthCheckJson / ExposedPortsJson, holding one row.
+            var legacyConnectionString = $"Data Source=file:legacydb_{Guid.NewGuid()}?mode=memory&cache=shared;Version=3;";
+            using var holder = new SQLiteConnection(legacyConnectionString);
+            holder.Open();
+            var ticks = DateTime.UtcNow.Ticks;
+            using (var create = holder.CreateCommand())
+            {
+                create.CommandText = @"
+                    CREATE TABLE Services (
+                        Id TEXT PRIMARY KEY, Name TEXT NOT NULL UNIQUE, Description TEXT, Type INTEGER,
+                        ExecutablePath TEXT NOT NULL, WorkingDirectory TEXT NOT NULL, Arguments TEXT,
+                        Status INTEGER, Port INTEGER, HostBinding TEXT, AutoStart INTEGER, Priority INTEGER,
+                        EnvironmentVariables TEXT, CreatedAt INTEGER, UpdatedAt INTEGER, SystemdUnitName TEXT,
+                        IsEnabled INTEGER);
+                    INSERT INTO Services VALUES ('legacy-id', 'LegacyService', 'old', 0, '/bin/legacy', '/tmp',
+                        '', 0, 8091, 'localhost', 0, 0, '', @ticks, @ticks, '', 1);";
+                create.Parameters.AddWithValue("@ticks", ticks);
+                create.ExecuteNonQuery();
+            }
+
+            // Act: point the repository at the legacy database and run the initializer against it.
+            SetConnectionString(legacyConnectionString);
+            InvokeInitializeDatabase();
+
+            // Assert: the columns were added and the legacy row reads back with defaults.
+            var columns = new List<string>();
+            using (var pragma = holder.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA table_info(Services)";
+                using var reader = pragma.ExecuteReader();
+                while (reader.Read())
+                    columns.Add(reader["name"].ToString()!);
+            }
+            columns.Should().Contain("HealthCheckJson");
+            columns.Should().Contain("ExposedPortsJson");
+
+            var legacy = await _sut.GetByIdAsync("legacy-id");
+            legacy.Should().NotBeNull();
+            legacy.Name.Should().Be("LegacyService");
+            legacy.HealthCheck.Should().BeNull();
+            legacy.ExposedPorts.Should().BeEmpty();
+
+            legacy.HealthCheck = new HealthCheckConfig { Type = HealthCheckType.Http, Endpoint = "/ok" };
+            (await _sut.UpdateAsync(legacy)).Should().BeTrue();
+            var migrated = await _sut.GetByIdAsync("legacy-id");
+            migrated.HealthCheck.Should().NotBeNull();
+            migrated.HealthCheck.Endpoint.Should().Be("/ok");
+        }
+
+        private static ManagedService CreateService(string name, int port)
+        {
+            return new ManagedService
+            {
+                Name = name,
+                Description = "Test",
+                ExecutablePath = "/bin/test",
+                WorkingDirectory = "/tmp",
+                Port = port
+            };
+        }
+
+        private void SetConnectionString(string connectionString)
+        {
+            var field = typeof(ServiceRepository).GetField("_connectionString", BindingFlags.NonPublic | BindingFlags.Instance);
+            field?.SetValue(_sut, connectionString);
+        }
+
+        private void InvokeInitializeDatabase()
+        {
+            var method = typeof(ServiceRepository).GetMethod("InitializeDatabase", BindingFlags.NonPublic | BindingFlags.Instance);
+            method?.Invoke(_sut, null);
         }
 
         /// <summary>

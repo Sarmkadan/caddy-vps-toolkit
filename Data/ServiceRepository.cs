@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Data.SQLite;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using CaddyVpsToolkit.Core;
 using CaddyVpsToolkit.Domain.Models;
@@ -132,10 +133,10 @@ namespace CaddyVpsToolkit.Data
                 command.CommandText = @"
                     INSERT INTO Services (Id, Name, Description, Type, ExecutablePath, WorkingDirectory,
                         Arguments, Status, Port, HostBinding, AutoStart, Priority, EnvironmentVariables,
-                        CreatedAt, UpdatedAt, SystemdUnitName, IsEnabled)
+                        CreatedAt, UpdatedAt, SystemdUnitName, IsEnabled, HealthCheckJson, ExposedPortsJson)
                     VALUES (@id, @name, @description, @type, @execPath, @workDir,
                         @args, @status, @port, @hostBinding, @autoStart, @priority, @envVars,
-                        @createdAt, @updatedAt, @systemdUnit, @isEnabled)";
+                        @createdAt, @updatedAt, @systemdUnit, @isEnabled, @healthCheck, @exposedPorts)";
 
                 command.Parameters.AddWithValue("@id", service.Id);
                 command.Parameters.AddWithValue("@name", service.Name);
@@ -154,6 +155,8 @@ namespace CaddyVpsToolkit.Data
                 command.Parameters.AddWithValue("@updatedAt", service.UpdatedAt.Ticks);
                 command.Parameters.AddWithValue("@systemdUnit", service.SystemdUnitName ?? "");
                 command.Parameters.AddWithValue("@isEnabled", service.IsEnabled ? 1 : 0);
+                command.Parameters.AddWithValue("@healthCheck", SerializeHealthCheck(service.HealthCheck));
+                command.Parameters.AddWithValue("@exposedPorts", SerializeExposedPorts(service.ExposedPorts));
 
                 await command.ExecuteNonQueryAsync();
             }
@@ -175,7 +178,8 @@ namespace CaddyVpsToolkit.Data
                         ExecutablePath = @execPath, WorkingDirectory = @workDir, Arguments = @args,
                         Status = @status, Port = @port, HostBinding = @hostBinding, AutoStart = @autoStart,
                         Priority = @priority, EnvironmentVariables = @envVars, UpdatedAt = @updatedAt,
-                        SystemdUnitName = @systemdUnit, IsEnabled = @isEnabled
+                        SystemdUnitName = @systemdUnit, IsEnabled = @isEnabled,
+                        HealthCheckJson = @healthCheck, ExposedPortsJson = @exposedPorts
                     WHERE Id = @id";
 
                 command.Parameters.AddWithValue("@id", service.Id);
@@ -194,6 +198,8 @@ namespace CaddyVpsToolkit.Data
                 command.Parameters.AddWithValue("@updatedAt", service.UpdatedAt.Ticks);
                 command.Parameters.AddWithValue("@systemdUnit", service.SystemdUnitName ?? "");
                 command.Parameters.AddWithValue("@isEnabled", service.IsEnabled ? 1 : 0);
+                command.Parameters.AddWithValue("@healthCheck", SerializeHealthCheck(service.HealthCheck));
+                command.Parameters.AddWithValue("@exposedPorts", SerializeExposedPorts(service.ExposedPorts));
 
                 return await command.ExecuteNonQueryAsync() > 0;
             }
@@ -249,8 +255,10 @@ namespace CaddyVpsToolkit.Data
             {
                 await connection.OpenAsync();
                 var command = connection.CreateCommand();
-                command.CommandText = "SELECT * FROM Services WHERE Name LIKE @query OR Description LIKE @query ORDER BY Name";
-                command.Parameters.AddWithValue("@query", $"%{query}%");
+                command.CommandText = @"SELECT * FROM Services
+                    WHERE Name LIKE @query ESCAPE '\' OR Description LIKE @query ESCAPE '\'
+                    ORDER BY Name";
+                command.Parameters.AddWithValue("@query", $"%{EscapeLikePattern(query)}%");
 
                 using (var reader = await command.ExecuteReaderAsync())
                 {
@@ -278,11 +286,49 @@ namespace CaddyVpsToolkit.Data
                 AutoStart = (long)reader["AutoStart"] > 0,
                 Priority = (int)(long)reader["Priority"],
                 EnvironmentVariables = reader["EnvironmentVariables"].ToString(),
-                CreatedAt = new DateTime((long)reader["CreatedAt"]),
-                UpdatedAt = new DateTime((long)reader["UpdatedAt"]),
+                CreatedAt = new DateTime((long)reader["CreatedAt"], DateTimeKind.Utc),
+                UpdatedAt = new DateTime((long)reader["UpdatedAt"], DateTimeKind.Utc),
                 SystemdUnitName = reader["SystemdUnitName"].ToString(),
-                IsEnabled = (long)reader["IsEnabled"] > 0
+                IsEnabled = (long)reader["IsEnabled"] > 0,
+                HealthCheck = DeserializeHealthCheck(reader["HealthCheckJson"]),
+                ExposedPorts = DeserializeExposedPorts(reader["ExposedPortsJson"])
             };
+        }
+
+        /// <summary>
+        /// Escapes LIKE wildcards so that user input is matched literally. Uses backslash as the escape character,
+        /// matching the <c>ESCAPE '\'</c> clause in the search query.
+        /// </summary>
+        private static string EscapeLikePattern(string value)
+        {
+            return value
+                .Replace("\\", "\\\\")
+                .Replace("%", "\\%")
+                .Replace("_", "\\_");
+        }
+
+        private static object SerializeHealthCheck(HealthCheckConfig healthCheck)
+        {
+            return healthCheck is null ? DBNull.Value : JsonSerializer.Serialize(healthCheck);
+        }
+
+        private static string SerializeExposedPorts(List<ServicePort> exposedPorts)
+        {
+            return JsonSerializer.Serialize(exposedPorts ?? new List<ServicePort>());
+        }
+
+        private static HealthCheckConfig? DeserializeHealthCheck(object column)
+        {
+            return column is string json && json.Length > 0
+                ? JsonSerializer.Deserialize<HealthCheckConfig>(json)
+                : null;
+        }
+
+        private static List<ServicePort> DeserializeExposedPorts(object column)
+        {
+            return column is string json && json.Length > 0
+                ? JsonSerializer.Deserialize<List<ServicePort>>(json) ?? new List<ServicePort>()
+                : new List<ServicePort>();
         }
 
         private void InitializeDatabase()
@@ -311,9 +357,31 @@ namespace CaddyVpsToolkit.Data
                             CreatedAt INTEGER,
                             UpdatedAt INTEGER,
                             SystemdUnitName TEXT,
-                            IsEnabled INTEGER
+                            IsEnabled INTEGER,
+                            HealthCheckJson TEXT,
+                            ExposedPortsJson TEXT
                         )";
                     command.ExecuteNonQuery();
+
+                    // Tables created before these columns existed need them added in place.
+                    var existingColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var pragma = connection.CreateCommand();
+                    pragma.CommandText = "PRAGMA table_info(Services)";
+                    using (var reader = pragma.ExecuteReader())
+                    {
+                        while (reader.Read())
+                            existingColumns.Add(reader["name"].ToString());
+                    }
+
+                    foreach (var column in new[] { "HealthCheckJson", "ExposedPortsJson" })
+                    {
+                        if (existingColumns.Contains(column))
+                            continue;
+
+                        var alter = connection.CreateCommand();
+                        alter.CommandText = $"ALTER TABLE Services ADD COLUMN {column} TEXT";
+                        alter.ExecuteNonQuery();
+                    }
                 }
             }
             catch (Exception ex)
