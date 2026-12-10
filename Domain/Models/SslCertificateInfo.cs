@@ -98,6 +98,9 @@ namespace CaddyVpsToolkit.Domain.Models
         /// <summary>UTC date/time the certificate expires.</summary>
         public DateTime ExpiresAt { get; set; }
 
+        /// <summary>Subject alternative names (SANs) extracted from the certificate.</summary>
+        public IEnumerable<string> SubjectAlternativeNames { get; set; } = Enumerable.Empty<string>();
+
         /// <summary>Number of whole days remaining until the certificate expires. Returns zero once expired.</summary>
         public int DaysUntilExpiry
         {
@@ -124,7 +127,7 @@ namespace CaddyVpsToolkit.Domain.Models
             }
         }
 
-        public override string ToString() => $"SslCertificateInfo {{ Domain = {Domain}, Subject = {Subject}, Issuer = {Issuer}, IssuedAt = {IssuedAt}, ExpiresAt = {ExpiresAt}, Domain = {Domain} }}";
+        public override string ToString() => $"SslCertificateInfo {{ Domain = {Domain}, Subject = {Subject}, Issuer = {Issuer}, IssuedAt = {IssuedAt}, ExpiresAt = {ExpiresAt}, SubjectAlternativeNames = [{string.Join(", ", SubjectAlternativeNames)}], Domain = {Domain} }}";
     }
 
     /// <summary>
