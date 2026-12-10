@@ -24,16 +24,26 @@ namespace CaddyVpsToolkit.BackgroundWorkers
         private readonly ILogger _logger;
         private readonly int _intervalSeconds;
         private readonly double _jitterPercent;
-        private readonly Random _random;
+        private readonly int _errorBackoffMs;
+        private readonly object _lifecycleLock = new();
         private CancellationTokenSource _cancellationTokenSource;
         private Task _workerTask;
 
+        /// <summary>
+        /// Initializes a new instance of the <see cref="HealthCheckWorker"/> class.
+        /// </summary>
+        /// <param name="intervalSeconds">Base delay between cycles, in seconds. Must be positive.</param>
+        /// <param name="jitterPercent">Random spread around the interval, as a fraction in [0, 1].</param>
+        /// <param name="errorBackoffMs">Initial delay after a failed cycle, in milliseconds. Must be positive.
+        /// Doubles on each consecutive failure, capped at the normal interval.</param>
+        /// <exception cref="ArgumentOutOfRangeException">Thrown when an interval or backoff is not positive, or the jitter is outside [0, 1].</exception>
         public HealthCheckWorker(
             HealthMonitoringService healthMonitor,
             ServiceManagementService serviceManager,
             ILogger logger,
             int intervalSeconds = 300,
-            double jitterPercent = 0.1)
+            double jitterPercent = 0.1,
+            int errorBackoffMs = 5000)
         {
             _healthMonitor = healthMonitor ?? throw new ArgumentNullException(nameof(healthMonitor));
             _serviceManager = serviceManager ?? throw new ArgumentNullException(nameof(serviceManager));
@@ -45,48 +55,76 @@ namespace CaddyVpsToolkit.BackgroundWorkers
             if (jitterPercent < 0 || jitterPercent > 1.0)
                 throw new ArgumentOutOfRangeException(nameof(jitterPercent), "Jitter percent must be between 0 and 1.");
 
+            if (errorBackoffMs <= 0)
+                throw new ArgumentOutOfRangeException(nameof(errorBackoffMs), "Error backoff must be positive.");
+
             _intervalSeconds = intervalSeconds;
             _jitterPercent = jitterPercent;
-            _random = new Random();
+            _errorBackoffMs = errorBackoffMs;
         }
 
+        /// <summary>
+        /// Starts the worker loop. Calling it while the worker is already running has no effect.
+        /// </summary>
         public async Task StartAsync()
         {
-            if (_cancellationTokenSource is not null)
-                return; // Already running
+            lock (_lifecycleLock)
+            {
+                if (_cancellationTokenSource is not null)
+                    return; // Already running
 
-            _cancellationTokenSource = new CancellationTokenSource();
-            _workerTask = RunWorkerAsync(_cancellationTokenSource.Token);
+                _cancellationTokenSource = new CancellationTokenSource();
+                _workerTask = RunWorkerAsync(_cancellationTokenSource.Token);
+            }
 
             await _logger.LogInfoAsync($"Health check worker started (interval: {_intervalSeconds}s, jitter: {_jitterPercent:P0})");
         }
 
+        /// <summary>
+        /// Cancels the worker loop and waits for it to exit. Safe to call when the worker is not running.
+        /// </summary>
+        /// <exception cref="Exception">Rethrows a non-cancellation fault from the worker loop after cleanup.</exception>
         public async Task StopAsync()
         {
-            if (_cancellationTokenSource is null)
-                return;
+            CancellationTokenSource cancellationTokenSource;
+            Task workerTask;
 
-            _cancellationTokenSource.Cancel();
+            lock (_lifecycleLock)
+            {
+                if (_cancellationTokenSource is null)
+                    return;
+
+                cancellationTokenSource = _cancellationTokenSource;
+                workerTask = _workerTask;
+                _cancellationTokenSource = null;
+                _workerTask = null;
+            }
+
             try
             {
-                await _workerTask;
+                cancellationTokenSource.Cancel();
+                await workerTask;
             }
             catch (OperationCanceledException)
             {
                 // Expected when cancelling
             }
-
-            _cancellationTokenSource.Dispose();
-            _cancellationTokenSource = null;
-            _workerTask = null;
+            finally
+            {
+                cancellationTokenSource.Dispose();
+            }
 
             await _logger.LogInfoAsync("Health check worker stopped");
         }
 
         private async Task RunWorkerAsync(CancellationToken cancellationToken)
         {
+            var consecutiveFailures = 0;
+
             while (!cancellationToken.IsCancellationRequested)
             {
+                int delayMs;
+
                 try
                 {
                     var services = await _serviceManager.GetAllServicesAsync();
@@ -111,17 +149,8 @@ namespace CaddyVpsToolkit.BackgroundWorkers
                         }
                     }
 
-                    // Calculate delay with jitter to avoid thundering herd
-                    int baseDelayMs = _intervalSeconds * 1000;
-                    double jitterRangeMs = baseDelayMs * _jitterPercent;
-                    
-                    // Generate a random offset between -jitterRangeMs and +jitterRangeMs
-                    double offsetMs = (_random.NextDouble() * 2 - 1) * jitterRangeMs;
-                    
-                    int totalDelayMs = (int)(baseDelayMs + offsetMs);
-
-                    // Wait for next interval or until cancellation
-                    await Task.Delay(TimeSpan.FromMilliseconds(totalDelayMs), cancellationToken);
+                    consecutiveFailures = 0;
+                    delayMs = CalculateIntervalDelayMs();
                 }
                 catch (OperationCanceledException)
                 {
@@ -129,12 +158,52 @@ namespace CaddyVpsToolkit.BackgroundWorkers
                 }
                 catch (Exception ex)
                 {
+                    consecutiveFailures++;
                     await _logger.LogErrorAsync($"Health check worker error: {ex.Message}");
+                    delayMs = CalculateErrorDelayMs(consecutiveFailures);
                 }
+
+                // Always wait between iterations, including after a failure, so a persistent error cannot spin the loop
+                await Task.Delay(TimeSpan.FromMilliseconds(delayMs), cancellationToken);
             }
         }
 
-        public bool IsRunning => _cancellationTokenSource is not null && !_cancellationTokenSource.Token.IsCancellationRequested;
+        /// <summary>
+        /// Computes the delay before the next cycle: the interval with a random jitter offset to avoid thundering herd.
+        /// </summary>
+        private int CalculateIntervalDelayMs()
+        {
+            int baseDelayMs = _intervalSeconds * 1000;
+            double jitterRangeMs = baseDelayMs * _jitterPercent;
+
+            // Generate a random offset between -jitterRangeMs and +jitterRangeMs
+            double offsetMs = (Random.Shared.NextDouble() * 2 - 1) * jitterRangeMs;
+
+            return (int)(baseDelayMs + offsetMs);
+        }
+
+        /// <summary>
+        /// Computes the delay after a failed cycle: exponential backoff from the configured initial value, capped at the normal interval.
+        /// </summary>
+        private int CalculateErrorDelayMs(int consecutiveFailures)
+        {
+            long intervalMs = (long)_intervalSeconds * 1000;
+            int shift = Math.Min(consecutiveFailures - 1, 30);
+            long delayMs = (long)_errorBackoffMs << shift;
+
+            return (int)Math.Min(delayMs, intervalMs);
+        }
+
+        public bool IsRunning
+        {
+            get
+            {
+                lock (_lifecycleLock)
+                {
+                    return _cancellationTokenSource is not null && !_cancellationTokenSource.Token.IsCancellationRequested;
+                }
+            }
+        }
 
         public string WorkerName => "HealthCheckWorker";
     }

@@ -23,9 +23,16 @@ namespace CaddyVpsToolkit.BackgroundWorkers
         private readonly ILogger _logger;
         private readonly int _intervalSeconds;
         private readonly int _retentionDays;
+        private readonly object _lifecycleLock = new();
         private CancellationTokenSource _cancellationTokenSource;
         private Task _workerTask;
 
+        /// <summary>
+        /// Initializes a new instance of the <see cref="MaintenanceWorker"/> class.
+        /// </summary>
+        /// <param name="intervalSeconds">Delay between maintenance passes, in seconds. Must be positive.</param>
+        /// <param name="retentionDays">Age in days after which health check records are deleted. Must be positive.</param>
+        /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="intervalSeconds"/> or <paramref name="retentionDays"/> is not positive.</exception>
         public MaintenanceWorker(
             IHealthCheckRepository healthCheckRepo,
             ILogger logger,
@@ -34,41 +41,67 @@ namespace CaddyVpsToolkit.BackgroundWorkers
         {
             _healthCheckRepo = healthCheckRepo ?? throw new ArgumentNullException(nameof(healthCheckRepo));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+
+            if (intervalSeconds <= 0)
+                throw new ArgumentOutOfRangeException(nameof(intervalSeconds), "Interval must be positive.");
+
+            if (retentionDays <= 0)
+                throw new ArgumentOutOfRangeException(nameof(retentionDays), "Retention days must be positive.");
+
             _intervalSeconds = intervalSeconds;
             _retentionDays = retentionDays;
         }
 
+        /// <summary>
+        /// Starts the worker loop. Calling it while the worker is already running has no effect.
+        /// </summary>
         public async Task StartAsync()
         {
-            await _logger.LogInfoAsync("StartAsync called");
-            if (_cancellationTokenSource is not null)
-                return;
+            lock (_lifecycleLock)
+            {
+                if (_cancellationTokenSource is not null)
+                    return;
 
-            _cancellationTokenSource = new CancellationTokenSource();
-            _workerTask = RunWorkerAsync(_cancellationTokenSource.Token);
+                _cancellationTokenSource = new CancellationTokenSource();
+                _workerTask = RunWorkerAsync(_cancellationTokenSource.Token);
+            }
 
             await _logger.LogInfoAsync($"Maintenance worker started (interval: {_intervalSeconds}s, retention: {_retentionDays}d)");
         }
 
+        /// <summary>
+        /// Cancels the worker loop and waits for it to exit. Safe to call when the worker is not running.
+        /// </summary>
+        /// <exception cref="Exception">Rethrows a non-cancellation fault from the worker loop after cleanup.</exception>
         public async Task StopAsync()
         {
-            await _logger.LogInfoAsync("StopAsync called");
-            if (_cancellationTokenSource is null)
-                return;
+            CancellationTokenSource cancellationTokenSource;
+            Task workerTask;
 
-            _cancellationTokenSource.Cancel();
+            lock (_lifecycleLock)
+            {
+                if (_cancellationTokenSource is null)
+                    return;
+
+                cancellationTokenSource = _cancellationTokenSource;
+                workerTask = _workerTask;
+                _cancellationTokenSource = null;
+                _workerTask = null;
+            }
+
             try
             {
-                await _workerTask;
+                cancellationTokenSource.Cancel();
+                await workerTask;
             }
             catch (OperationCanceledException)
             {
                 // Expected
             }
-
-            _cancellationTokenSource.Dispose();
-            _cancellationTokenSource = null;
-            _workerTask = null;
+            finally
+            {
+                cancellationTokenSource.Dispose();
+            }
 
             await _logger.LogInfoAsync("Maintenance worker stopped");
         }
@@ -80,9 +113,6 @@ namespace CaddyVpsToolkit.BackgroundWorkers
                 try
                 {
                     await PerformMaintenanceAsync();
-
-                    // Wait for next interval
-                    await Task.Delay(TimeSpan.FromSeconds(_intervalSeconds), cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -90,9 +120,11 @@ namespace CaddyVpsToolkit.BackgroundWorkers
                 }
                 catch (Exception ex)
                 {
-                    await _logger.LogErrorAsync("Maintenance worker error in RunWorkerAsync: " + ex.Message);
                     await _logger.LogErrorAsync($"Maintenance worker error: {ex.Message}");
                 }
+
+                // Wait for next interval; runs after failures too so a persistent error cannot spin the loop
+                await Task.Delay(TimeSpan.FromSeconds(_intervalSeconds), cancellationToken);
             }
         }
 
@@ -111,12 +143,20 @@ namespace CaddyVpsToolkit.BackgroundWorkers
             }
             catch (Exception ex)
             {
-                await _logger.LogErrorAsync("PerformMaintenanceAsync failed: " + ex.Message);
                 await _logger.LogErrorAsync($"Failed to clean old health records: {ex.Message}");
             }
         }
 
-        public bool IsRunning => _cancellationTokenSource is not null && !_cancellationTokenSource.Token.IsCancellationRequested;
+        public bool IsRunning
+        {
+            get
+            {
+                lock (_lifecycleLock)
+                {
+                    return _cancellationTokenSource is not null && !_cancellationTokenSource.Token.IsCancellationRequested;
+                }
+            }
+        }
 
         public string WorkerName => "MaintenanceWorker";
     }
