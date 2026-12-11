@@ -90,10 +90,14 @@ namespace CaddyVpsToolkit.Services
 
         var activeRoutes = routes.Where(r => r.IsActive).ToList();
 
-        // Group routes by their matcher key (Domain + Path)
+        // Group routes by their matcher key (Domain + Path). Paths are case-sensitive; domains are
+        // DNS names and compare case-insensitively.
         var routeGroups = activeRoutes
-            .GroupBy(r => new { r.Domain, Path = r.Path ?? "/" })
-            .Where(g => g.Count() > 1)
+            .GroupBy(r => r.Path ?? "/")
+            .SelectMany(pathGroup => pathGroup
+                .GroupBy(r => r.Domain, StringComparer.OrdinalIgnoreCase)
+                .Where(g => g.Count() > 1)
+                .Select(g => (Domain: g.Key, Path: pathGroup.Key, Routes: g.ToList())))
             .ToList();
 
         if (routeGroups.Count == 0)
@@ -107,10 +111,10 @@ namespace CaddyVpsToolkit.Services
 
         foreach (var group in routeGroups)
         {
-            conflictReport.AppendLine($"Conflict for: {group.Key.Domain}{group.Key.Path}");
+            conflictReport.AppendLine($"Conflict for: {group.Domain}{group.Path}");
             conflictReport.AppendLine("  Routes:");
 
-            foreach (var route in group)
+            foreach (var route in group.Routes)
             {
                 var routeInfo = $"    - Route ID: {route.Id ?? "(none)"}";
                 if (!string.IsNullOrWhiteSpace(route.ServiceId))
