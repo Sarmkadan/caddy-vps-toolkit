@@ -556,6 +556,7 @@ namespace CaddyVpsToolkit.Services
         /// <param name="routes">The list of Caddy routes.</param>
         /// <returns>The generated JSON configuration.</returns>
         /// <exception cref="ArgumentNullException">Thrown when <paramref name="globalConfig"/> is null.</exception>
+        /// <exception cref="System.ComponentModel.DataAnnotations.ValidationException">Thrown when an active route fails <see cref="CaddyRoute.Validate"/>.</exception>
         public string GenerateCaddyJsonAsync(CaddyConfig globalConfig, List<CaddyRoute> routes)
         {
             ArgumentNullException.ThrowIfNull(globalConfig);
@@ -583,8 +584,14 @@ namespace CaddyVpsToolkit.Services
                 writer.WriteStringValue(FormattableString.Invariant($":{globalConfig.HttpsPort}"));
                 writer.WriteEndArray();
 
+                var activeRoutes = routes.Where(r => r.IsActive).ToList();
+                foreach (var route in activeRoutes)
+                    route.Validate();
+
+                // Caddy evaluates routes in order and stops at the first terminal match, so a longer
+                // path must precede the bare-host route for the same domain.
                 writer.WriteStartArray("routes");
-                foreach (var route in routes.Where(r => r.IsActive))
+                foreach (var route in activeRoutes.OrderByDescending(r => HasNonRootPath(r) ? r.Path.Length : 0))
                 {
                     writer.WriteStartObject();
 
@@ -593,10 +600,24 @@ namespace CaddyVpsToolkit.Services
                     writer.WriteStartArray("host");
                     writer.WriteStringValue(route.Domain);
                     writer.WriteEndArray();
+                    if (HasNonRootPath(route))
+                    {
+                        writer.WriteStartArray("path");
+                        writer.WriteStringValue(FormattableString.Invariant($"{route.Path}*"));
+                        writer.WriteEndArray();
+                    }
                     writer.WriteEndObject();
                     writer.WriteEndArray();
 
                     writer.WriteStartArray("handle");
+                    if (route.StripPath && HasNonRootPath(route))
+                    {
+                        writer.WriteStartObject();
+                        writer.WriteString("handler", "rewrite");
+                        writer.WriteString("strip_path_prefix", route.Path);
+                        writer.WriteEndObject();
+                    }
+
                     writer.WriteStartObject();
                     writer.WriteString("handler", "reverse_proxy");
                     writer.WriteStartArray("upstreams");
@@ -604,9 +625,16 @@ namespace CaddyVpsToolkit.Services
                     writer.WriteString("dial", GetDialAddress(route.UpstreamUrl));
                     writer.WriteEndObject();
                     writer.WriteEndArray();
+                    WriteRequestHeaders(writer, route);
+                    writer.WriteStartObject("transport");
+                    writer.WriteString("protocol", "http");
+                    writer.WriteString("read_timeout", FormattableString.Invariant($"{route.TimeoutSeconds}s"));
+                    writer.WriteString("write_timeout", FormattableString.Invariant($"{route.TimeoutSeconds}s"));
+                    writer.WriteEndObject();
                     writer.WriteEndObject();
                     writer.WriteEndArray();
 
+                    writer.WriteBoolean("terminal", true);
                     writer.WriteEndObject();
                 }
                 writer.WriteEndArray();
@@ -620,6 +648,43 @@ namespace CaddyVpsToolkit.Services
             }
 
             return Encoding.UTF8.GetString(stream.ToArray());
+        }
+
+        /// <summary>
+        /// Writes the <c>headers.request.set</c> object of a reverse-proxy handler. Nothing is written when the
+        /// route has no custom headers and does not preserve the Host header. An explicit custom <c>Host</c>
+        /// header takes precedence over <see cref="CaddyRoute.PreserveHostHeader"/> so the JSON never holds two
+        /// <c>Host</c> properties.
+        /// </summary>
+        /// <param name="writer">The writer positioned inside the reverse-proxy handler object.</param>
+        /// <param name="route">The validated route.</param>
+        private static void WriteRequestHeaders(Utf8JsonWriter writer, CaddyRoute route)
+        {
+            var hasCustomHost = route.CustomHeaders.Keys.Any(k => string.Equals(k, "Host", StringComparison.OrdinalIgnoreCase));
+            var preserveHost = route.PreserveHostHeader && !hasCustomHost;
+            if (!preserveHost && route.CustomHeaders.Count == 0)
+                return;
+
+            writer.WriteStartObject("headers");
+            writer.WriteStartObject("request");
+            writer.WriteStartObject("set");
+            if (preserveHost)
+            {
+                writer.WriteStartArray("Host");
+                writer.WriteStringValue("{http.request.host}");
+                writer.WriteEndArray();
+            }
+
+            foreach (var header in route.CustomHeaders)
+            {
+                writer.WriteStartArray(header.Key);
+                writer.WriteStringValue(header.Value ?? string.Empty);
+                writer.WriteEndArray();
+            }
+
+            writer.WriteEndObject();
+            writer.WriteEndObject();
+            writer.WriteEndObject();
         }
 
         /// <summary>
