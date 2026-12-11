@@ -10,6 +10,7 @@ using System.IO;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
+using CaddyVpsToolkit.Configuration;
 using CaddyVpsToolkit.Core;
 using CaddyVpsToolkit.Domain.Models;
 using CaddyVpsToolkit.Services;
@@ -21,21 +22,21 @@ namespace CaddyVpsToolkit
 {
     class Program
     {
-        static async Task Main(string[] args)
+        static async Task<int> Main(string[] args)
         {
             try
             {
                 var services = new ServiceCollection();
                 ConfigureServices(services);
-                var serviceProvider = services.BuildServiceProvider();
+                await using var serviceProvider = services.BuildServiceProvider();
 
                 var cli = serviceProvider.GetRequiredService<CliCommandHandler>();
-                await cli.HandleAsync(args);
+                return await cli.HandleAsync(args);
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[ERROR] {ex.Message}");
-                Environment.Exit(1);
+                return 1;
             }
         }
 
@@ -57,6 +58,7 @@ namespace CaddyVpsToolkit
             services.AddSingleton<ServiceManagementService>();
             services.AddSingleton<CaddyConfigurationService>();
             services.AddSingleton<SystemdUnitService>();
+            services.AddSingleton(new UpstreamManagementOptions());
             services.AddSingleton<HealthMonitoringService>();
             services.AddSingleton<ConfigurationService>();
 
@@ -75,6 +77,8 @@ namespace CaddyVpsToolkit
             services.AddSingleton<ISslCertificateMonitoringService, SslCertificateMonitoringService>();
 
             // CLI
+            // Lazy so that commands which never touch systemd still run where systemctl is absent
+            services.AddSingleton(sp => new Lazy<SystemdUnitService>(() => sp.GetRequiredService<SystemdUnitService>()));
             services.AddSingleton<CliCommandHandler>();
         }
     }

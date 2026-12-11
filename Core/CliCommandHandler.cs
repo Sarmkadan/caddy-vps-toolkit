@@ -10,6 +10,7 @@ using System.Globalization;
 using System.Threading.Tasks;
 using CaddyVpsToolkit.Domain.Models;
 using CaddyVpsToolkit.Services;
+using CaddyVpsToolkit.Utilities;
 
 namespace CaddyVpsToolkit.Core
 {
@@ -21,7 +22,7 @@ namespace CaddyVpsToolkit.Core
         private readonly ServiceManagementService _serviceManager;
         private readonly HealthMonitoringService _healthMonitor;
         private readonly CaddyConfigurationService _caddyConfig;
-        private readonly SystemdUnitService _systemdUnit;
+        private readonly Lazy<SystemdUnitService> _systemdUnit;
         private readonly ConfigurationService _config;
         private readonly IBackupService _backup;
         private readonly ILogAggregationService _logAggregation;
@@ -31,7 +32,7 @@ namespace CaddyVpsToolkit.Core
             ServiceManagementService serviceManager,
             HealthMonitoringService healthMonitor,
             CaddyConfigurationService caddyConfig,
-            SystemdUnitService systemdUnit,
+            Lazy<SystemdUnitService> systemdUnit,
             ConfigurationService config,
             IBackupService backup,
             ILogAggregationService logAggregation,
@@ -50,15 +51,18 @@ namespace CaddyVpsToolkit.Core
         /// <summary>
         /// Handle CLI command
         /// </summary>
-        public async Task HandleAsync(string[] args)
+        /// <param name="args">Command-line arguments; the first element is the command name.</param>
+        /// <returns>Process exit code: 0 on success, 1 on usage error, failure or unhandled exception.</returns>
+        public async Task<int> HandleAsync(string[] args)
         {
             if (args is null || args.Length == 0)
             {
                 PrintUsage();
-                return;
+                return 0;
             }
 
             var command = args[0].ToLower();
+            var exitCode = 0;
 
             try
             {
@@ -85,7 +89,7 @@ namespace CaddyVpsToolkit.Core
                     case "health-check":
                         if (args.Length < 2)
                             throw new ArgumentException("Service ID required");
-                        await PerformHealthCheckAsync(args[1]);
+                        exitCode = await PerformHealthCheckAsync(args[1]);
                         break;
 
                     case "health-summary":
@@ -118,26 +122,38 @@ namespace CaddyVpsToolkit.Core
                         await BackupListAsync(args);
                         break;
 
+                    case "backup-verify":
+                        if (args.Length < 2)
+                            throw new ArgumentException("Backup file path required");
+                        exitCode = await BackupVerifyAsync(args[1]);
+                        break;
+
+                    case "caddy-validate":
+                        exitCode = await CaddyValidateAsync(args);
+                        break;
+
                     case "logs-view":
                         await LogsViewAsync(args);
                         break;
 
                     case "ssl-check":
-                        await SslCheckAsync(args);
+                        exitCode = await SslCheckAsync(args);
                         break;
 
                     default:
                         Console.Error.WriteLine($"Unknown command: {command}");
                         PrintUsage();
-                        Environment.Exit(1);
+                        exitCode = 1;
                         break;
                 }
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[ERROR] {ex.Message}");
-                Environment.Exit(1);
+                return 1;
             }
+
+            return exitCode;
         }
 
         private async Task ListServicesAsync(string[] args)
@@ -178,7 +194,7 @@ namespace CaddyVpsToolkit.Core
             Console.WriteLine($"Updated: {service.UpdatedAt:O}");
         }
 
-        private async Task PerformHealthCheckAsync(string serviceId)
+        private async Task<int> PerformHealthCheckAsync(string serviceId)
         {
             try
             {
@@ -191,11 +207,13 @@ namespace CaddyVpsToolkit.Core
 
                 if (!string.IsNullOrEmpty(result.ErrorMessage))
                     Console.WriteLine($"Error: {result.ErrorMessage}");
+
+                return 0;
             }
             catch (HealthCheckException ex)
             {
                 Console.Error.WriteLine($"Health check failed: {ex.Message}");
-                Environment.Exit(1);
+                return 1;
             }
         }
 
@@ -321,7 +339,7 @@ namespace CaddyVpsToolkit.Core
             }
         }
 
-        private async Task SslCheckAsync(string[] args)
+        private async Task<int> SslCheckAsync(string[] args)
         {
             // If a domain is specified check that one, otherwise check all enabled services
             if (args.Length >= 2 && !args[1].StartsWith("--"))
@@ -332,11 +350,11 @@ namespace CaddyVpsToolkit.Core
                 if (!outcome.IsSuccess)
                 {
                     Console.Error.WriteLine($"[ERROR] {outcome.ErrorMessage}");
-                    return;
+                    return 1;
                 }
 
                 PrintSslResult(outcome.Data);
-                return;
+                return 0;
             }
 
             // Check all services
@@ -346,7 +364,7 @@ namespace CaddyVpsToolkit.Core
             if (results.Count == 0)
             {
                 Console.WriteLine("No services with public domains found to check.");
-                return;
+                return 0;
             }
 
             Console.WriteLine($"{"Domain",-30} {"Status",-14} {"Expires",-12} Message");
@@ -359,6 +377,39 @@ namespace CaddyVpsToolkit.Core
                     : "N/A";
                 Console.WriteLine($"{result.Domain,-30} {result.Status,-14} {expiry,-12} {result.Message}");
             }
+
+            return 0;
+        }
+
+        private async Task<int> BackupVerifyAsync(string backupFilePath)
+        {
+            var result = await _backup.VerifyBackupAsync(backupFilePath);
+
+            Console.WriteLine($"Stored SHA-256:   {result.ExpectedChecksum ?? "(none)"}");
+            Console.WriteLine($"Computed SHA-256: {result.ComputedChecksum}");
+
+            if (result.IsIntact)
+            {
+                Console.WriteLine("Checksum match: YES");
+                return 0;
+            }
+
+            Console.WriteLine("Checksum match: NO");
+            return 1;
+        }
+
+        private async Task<int> CaddyValidateAsync(string[] args)
+        {
+            var path = args.Length >= 2
+                ? args[1]
+                : PathUtilities.SafeCombine(AppConstants.CaddyConfigDirectory, AppConstants.CaddyfileName);
+
+            var content = await _caddyConfig.ReadCaddyfileAsync(path);
+            // Throws CaddyOperationException on unmatched braces; reported by HandleAsync as [ERROR]
+            await _caddyConfig.ValidateCaddyfileAsync(content);
+
+            Console.WriteLine($"Caddyfile is valid: {path}");
+            return 0;
         }
 
         private static void PrintSslResult(SslCertificateCheckResult result)
@@ -400,7 +451,9 @@ namespace CaddyVpsToolkit.Core
             Console.WriteLine("  backup-create             Create a configuration backup (--output <path>)");
             Console.WriteLine("  backup-restore <path>     Restore configuration from a backup file");
             Console.WriteLine("  backup-list               List available backups (--dir <path>)");
-            Console.WriteLine("  logs-view                 View aggregated logs (--lines N, --level L, --service ID)");
+            Console.WriteLine("  backup-verify <path>      Verify a backup file's SHA-256 checksum (exit 1 on mismatch)");
+            Console.WriteLine("  caddy-validate [<path>]   Check Caddyfile brace balance (default: /etc/caddy/Caddyfile)");
+            Console.WriteLine("  logs-view                 View aggregated logs (--lines N, --level L, --service ID, --since TIMESTAMP)");
             Console.WriteLine("  ssl-check [<domain>]      Check SSL certificate status for a domain or all services");
         }
 
