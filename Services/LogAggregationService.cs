@@ -203,12 +203,14 @@ namespace CaddyVpsToolkit.Services
             if (!match.Success)
                 return null;
 
-            if (!DateTime.TryParse(match.Groups["ts"].Value, CultureInfo.InvariantCulture, DateTimeStyles.None, out var timestamp))
+            // Timestamps without an offset are read as UTC, not server-local time.
+            const DateTimeStyles styles = DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal;
+            if (!DateTime.TryParse(match.Groups["ts"].Value, CultureInfo.InvariantCulture, styles, out var timestamp))
                 return null;
 
             return new LogEntry
             {
-                Timestamp = timestamp.ToUniversalTime(),
+                Timestamp = timestamp,
                 Level = NormalizeLevel(match.Groups["level"].Value.Trim()),
                 Message = match.Groups["msg"].Value.Trim(),
                 Source = source,

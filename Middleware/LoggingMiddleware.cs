@@ -41,13 +41,20 @@ namespace CaddyVpsToolkit.Middleware
         private readonly LogLevel _minLevel;
         private readonly bool _consoleOutput;
         private readonly object _lockObject = new();
+        private readonly long _maxLogSizeBytes;
         private const long MaxLogSizeBytes = 10 * 1024 * 1024; // 10MB
 
         public FileLogger(string logPath, LogLevel minLevel = LogLevel.Info, bool consoleOutput = true)
+            : this(logPath, minLevel, consoleOutput, MaxLogSizeBytes)
+        {
+        }
+
+        internal FileLogger(string logPath, LogLevel minLevel, bool consoleOutput, long maxLogSizeBytes)
         {
             _logPath = logPath ?? throw new ArgumentNullException(nameof(logPath));
             _minLevel = minLevel;
             _consoleOutput = consoleOutput;
+            _maxLogSizeBytes = maxLogSizeBytes;
 
             // Ensure directory exists
             var dir = Path.GetDirectoryName(_logPath);
@@ -87,7 +94,7 @@ namespace CaddyVpsToolkit.Middleware
                 try
                 {
                     // Check file size and rotate if needed
-                    if (File.Exists(_logPath) && new FileInfo(_logPath).Length > MaxLogSizeBytes)
+                    if (File.Exists(_logPath) && new FileInfo(_logPath).Length > _maxLogSizeBytes)
                     {
                         var backupPath = $"{_logPath}.{DateTime.UtcNow:yyyyMMdd_HHmmss}";
                         File.Move(_logPath, backupPath);
@@ -104,16 +111,32 @@ namespace CaddyVpsToolkit.Middleware
     }
 
     /// <summary>
-    /// In-memory logger for testing and minimal overhead scenarios
+    /// In-memory logger for testing and minimal overhead scenarios.
+    /// Safe for concurrent use.
     /// </summary>
     public sealed class MemoryLogger : ILogger
     {
-        private readonly List<string> _logs = new();
+        private readonly Queue<string> _logs = new();
+        private readonly object _lockObject = new();
         private readonly LogLevel _minLevel;
+        private readonly int? _maxEntries;
 
-        public MemoryLogger(LogLevel minLevel = LogLevel.Info)
+        /// <summary>
+        /// Initializes a new instance of the <see cref="MemoryLogger"/> class.
+        /// </summary>
+        /// <param name="minLevel">Entries below this level are discarded.</param>
+        /// <param name="maxEntries">
+        /// Maximum number of entries kept, or <see langword="null"/> for unbounded storage.
+        /// When exceeded, the oldest entries are dropped. Must be greater than zero when provided.
+        /// </param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxEntries"/> is less than or equal to zero.</exception>
+        public MemoryLogger(LogLevel minLevel = LogLevel.Info, int? maxEntries = null)
         {
+            if (maxEntries is <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxEntries), "Max entries must be greater than zero when provided.");
+
             _minLevel = minLevel;
+            _maxEntries = maxEntries;
         }
 
         public async Task LogInfoAsync(string message)
@@ -134,11 +157,35 @@ namespace CaddyVpsToolkit.Middleware
                 return;
 
             var timestamp = DateTime.UtcNow.ToString("o");
-            _logs.Add($"[{timestamp}] [{level}] {message}");
+            var entry = $"[{timestamp}] [{level}] {message}";
+
+            lock (_lockObject)
+            {
+                _logs.Enqueue(entry);
+                if (_maxEntries is int max)
+                {
+                    while (_logs.Count > max)
+                        _logs.Dequeue();
+                }
+            }
+
             await Task.CompletedTask;
         }
 
-        public List<string> GetLogs() => new(_logs);
-        public void Clear() => _logs.Clear();
+        public List<string> GetLogs()
+        {
+            lock (_lockObject)
+            {
+                return new List<string>(_logs);
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_lockObject)
+            {
+                _logs.Clear();
+            }
+        }
     }
 }
